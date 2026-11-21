@@ -134,6 +134,10 @@ const common = {
   runtime_mode: RuntimeMode,
   interaction_mode: ProviderInteractionMode,
 };
+const AcpPolicy = Schema.Struct({
+  kind: Schema.Literal("acp"),
+  permission_mode: Schema.Literals(["plan", "default", "auto-accept-edits", "full-access"]),
+});
 const Permissions = Schema.Union([
   Schema.Struct({
     ...common,
@@ -144,6 +148,11 @@ const Permissions = Schema.Union([
     ...common,
     driver: Schema.Literal("claude_stream_json"),
     provider_policy: BridgetClaudeProviderPolicy,
+  }),
+  Schema.Struct({
+    ...common,
+    driver: Schema.Literal("acp"),
+    provider_policy: AcpPolicy,
   }),
 ]);
 export const BridgetPermissions = Schema.declareConstructor<

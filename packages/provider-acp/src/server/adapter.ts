@@ -8369,6 +8369,44 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const compactSession = isCompactionMessage(turnInput.message)
               ? flavor.compactSession
               : undefined;
+            const bridgetPermissionCwd = turnInput.runtimePolicy.cwd;
+            const bridgetPermissionSession =
+              promptParts?.instructionState?.hasBridgetMcp === true && bridgetPermissionCwd !== null
+                ? yield* mcpSessions.read(turnInput.threadId)
+                : undefined;
+            const bridgetPermissionRevision =
+              bridgetPermissionSession !== undefined && bridgetPermissionCwd !== null
+                ? McpProviderSession.publishMcpProviderPermissions(
+                    bridgetPermissionSession,
+                    {
+                      version: 1,
+                      source: "provider_turn",
+                      run_id: turnInput.runId,
+                      provider_session_id: bridgetPermissionSession.providerSessionId,
+                      provider_instance_id: bridgetPermissionSession.providerInstanceId,
+                      driver: "acp",
+                      cwd: bridgetPermissionCwd,
+                      runtime_mode: turnInput.runtimePolicy.runtimeMode,
+                      interaction_mode: turnInput.runtimePolicy.interactionMode,
+                      provider_policy: {
+                        kind: "acp",
+                        permission_mode:
+                          turnInput.runtimePolicy.interactionMode === "plan"
+                            ? "plan"
+                            : turnInput.runtimePolicy.runtimeMode === "full-access" ||
+                                turnInput.runtimePolicy.runtimeMode === "auto"
+                              ? "full-access"
+                              : turnInput.runtimePolicy.runtimeMode === "auto-accept-edits"
+                                ? "auto-accept-edits"
+                                : "default",
+                      },
+                    },
+                    {
+                      attemptId: turnInput.attemptId,
+                      providerThreadId: turnInput.providerThread.id,
+                    },
+                  )
+                : undefined;
             yield* (
               compactSession === undefined
                 ? runtime.prompt({ prompt: promptParts!.prompt }, promptOptions)
@@ -8513,6 +8551,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     );
                   }),
                 ).pipe(Effect.asVoid),
+              ),
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (
+                    bridgetPermissionSession !== undefined &&
+                    bridgetPermissionRevision !== undefined
+                  ) {
+                    McpProviderSession.invalidateMcpProviderPermissions(
+                      bridgetPermissionSession,
+                      turnInput.runId,
+                      bridgetPermissionRevision,
+                    );
+                  }
+                }),
               ),
               Effect.forkIn(sessionScope),
             );

@@ -33,7 +33,7 @@ export const BridgetLineageTaskV1 = Schema.Struct({
   started_at: Schema.NullOr(UnixSeconds),
   completed_at: Schema.NullOr(UnixSeconds),
   agent_type: bounded(256),
-  execution_protocol: Schema.Literals(["codex_app_server", "claude_stream_json"]),
+  execution_protocol: Schema.Literals(["codex_app_server", "claude_stream_json", "acp"]),
   model: bounded(512),
   effort: Schema.NullOr(bounded(256)),
   cwd: bounded(4096),
