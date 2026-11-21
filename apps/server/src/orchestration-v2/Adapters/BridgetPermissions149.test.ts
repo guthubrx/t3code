@@ -404,6 +404,11 @@ describe("Claude launch context capture (spec 149)", () => {
         assert.isUndefined(managed.bridgetPermissionInputs);
         const hooksOption = yield* f.open({ hooks: {} });
         assert.isUndefined(hooksOption.bridgetPermissionInputs);
+        // Only T3's own goal Stop hook is permission-neutral; a foreign Stop hook stays opaque.
+        const foreignStop = yield* f.open({
+          hooks: { Stop: [{ hooks: [() => Promise.resolve({})] }] },
+        });
+        assert.isUndefined(foreignStop.bridgetPermissionInputs);
         const sandboxFlag = yield* f.open({ extraArgs: { sandbox: "1" } });
         assert.isUndefined(sandboxFlag.bridgetPermissionInputs);
         const promptTool = yield* f.open({ permissionPromptToolName: "ask" });

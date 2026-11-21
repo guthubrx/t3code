@@ -2936,17 +2936,31 @@ const subagentDeviceInstructions: HookCallback = () =>
     },
   });
 
-// Only this callback adds prompt context without deciding or changing permissions.
+// T3's own goal Stop hooks only end or continue a turn; they never decide tool permissions.
+const permissionNeutralStopHooks = new WeakSet<HookCallback>();
+
+// Only these T3-owned callbacks may be present: the subagent context hook and the goal Stop hook.
 function claudePermissionHooksRepresented(hooks: ClaudeAgentSdkQueryOptions["hooks"]): boolean {
   if (hooks === undefined) return true;
-  const matcher = hooks.SubagentStart?.[0];
+  const events = Object.keys(hooks);
+  const single = (event: "SubagentStart" | "Stop", accept: (hook: HookCallback) => boolean) => {
+    const matchers = hooks[event];
+    if (matchers === undefined) return true;
+    const matcher = matchers[0];
+    return (
+      matchers.length === 1 &&
+      matcher !== undefined &&
+      Object.keys(matcher).length === 1 &&
+      matcher.hooks.length === 1 &&
+      matcher.hooks[0] !== undefined &&
+      accept(matcher.hooks[0])
+    );
+  };
   return (
-    Object.keys(hooks).length === 1 &&
-    hooks.SubagentStart?.length === 1 &&
-    matcher !== undefined &&
-    Object.keys(matcher).length === 1 &&
-    matcher.hooks.length === 1 &&
-    matcher.hooks[0] === subagentDeviceInstructions
+    events.length > 0 &&
+    events.every((event) => event === "SubagentStart" || event === "Stop") &&
+    single("SubagentStart", (hook) => hook === subagentDeviceInstructions) &&
+    single("Stop", (hook) => permissionNeutralStopHooks.has(hook))
   );
 }
 
@@ -13866,6 +13880,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 return pendingWake !== undefined && (yield* pendingWake) ? { continue: false } : {};
               }),
             );
+          permissionNeutralStopHooks.add(onStop);
           const bridgetCredential = mcpSession;
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
