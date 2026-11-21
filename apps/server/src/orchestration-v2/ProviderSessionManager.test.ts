@@ -1,3 +1,4 @@
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as NetAddress from "effect/net/NetAddress";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -19,7 +20,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
-  type ProviderSessionId,
+  ProviderSessionId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -48,14 +49,19 @@ import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
+  buildCodexTurnStartParams,
   CodexProviderCapabilitiesV2,
   normalizeCodexThreadLoadModelSelection,
 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as ServerConfig169 from "../config.ts";
+import * as ServerSecretStore169 from "../auth/ServerSecretStore.ts";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { type ProviderAdapterV2TurnInput } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
@@ -488,6 +494,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly backgroundTasksEndWithProcess?: boolean;
     readonly hangSessionScopeClose?: boolean;
     readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+    readonly onStartTurn?: (input: ProviderAdapterV2TurnInput) => Effect.Effect<void>;
     readonly interruptTurn?: Effect.Effect<void>;
     readonly beforeUnload?: Effect.Effect<void>;
     readonly unloads?: Queue.Queue<string>;
@@ -610,7 +617,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
               ...current,
               resumeCount: current.resumeCount + 1,
             })).pipe(Effect.as(threadInput.providerThread)),
-          startTurn: () => options.startTurn ?? Effect.void,
+          startTurn: (input) => options.onStartTurn?.(input) ?? options.startTurn ?? Effect.void,
           steerTurn: () => Effect.void,
           interruptTurn: () =>
             Ref.update(state, (current) => ({
@@ -676,6 +683,8 @@ function layerTest(input: {
   readonly backgroundTasksEndWithProcess?: boolean;
   readonly hangSessionScopeClose?: boolean;
   readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+  readonly onStartTurn?: (input: ProviderAdapterV2TurnInput) => Effect.Effect<void>;
+  readonly configureMcp?: boolean;
   readonly interruptTurn?: Effect.Effect<void>;
   readonly beforeUnload?: Effect.Effect<void>;
   readonly unloads?: Queue.Queue<string>;
@@ -728,6 +737,7 @@ function layerTest(input: {
         ? {}
         : { hangSessionScopeClose: input.hangSessionScopeClose }),
       ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
+      ...(input.onStartTurn === undefined ? {} : { onStartTurn: input.onStartTurn }),
       ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
       ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
       ...(input.unloads === undefined ? {} : { unloads: input.unloads }),
@@ -770,6 +780,7 @@ function layerTest(input: {
     McpProviderSessions.layer,
     ProviderSessionManager.layerWithOptions({
       idleTimeoutMs: input.idleTimeoutMs,
+      ...(input.configureMcp === undefined ? {} : { configureMcp: input.configureMcp }),
       ...(input.maxIdlePinMs === undefined ? {} : { maxIdlePinMs: input.maxIdlePinMs }),
     }).pipe(
       Layer.provide(
@@ -789,7 +800,11 @@ function layerTest(input: {
         ),
       ),
     ),
-  ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+  ).pipe(
+    Layer.provide(
+      Layer.mergeAll(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer), NodeCrypto.layer),
+    ),
+  );
 }
 
 const fakeHttpServer = HttpServer.HttpServer.of({
@@ -808,7 +823,9 @@ const layerTestMcpRegistry = Layer.effect(
 ).pipe(
   Layer.provide(Layer.succeed(HttpServer.HttpServer, fakeHttpServer)),
   Layer.provide(Layer.succeed(ServerEnvironment.ServerEnvironment, fakeEnvironment)),
-  Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.provide(
+    Layer.mergeAll(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer), NodeCrypto.layer),
+  ),
 );
 
 const layerPausingMcpRegistry = (pause: {
@@ -5792,7 +5809,11 @@ it.effect.each(["missing", "file"] as const)(
           [],
         );
       }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
-    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer), NodeCrypto.layer),
+      ),
+    ),
 );
 
 it.effect(
@@ -5842,7 +5863,11 @@ it.effect(
           before.providerSessions,
         );
       }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
-    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer), NodeCrypto.layer),
+      ),
+    ),
 );
 
 it.effect(
@@ -5902,6 +5927,129 @@ it.effect("ProviderSessionManagerV2 withholds device tools while device support 
       "agent device access granted device tools with device support off for a missing project",
     );
   }),
+);
+
+it.effect.each([false, true])(
+  "SPEC169 reads real file changes on an already attached turn (MCP %s)",
+  (configureMcp) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const config = yield* ServerConfig169.ServerConfig;
+      yield* settings.start;
+      const changes = yield* settings.subscribeChanges;
+      const fs = yield* FileSystem.FileSystem;
+      const observed: Array<{
+        text: string;
+        preference: ProviderAdapterV2TurnInput["bridgetDelegationPreference"];
+        config: McpProviderSession.McpProviderSessionConfig | undefined;
+      }> = [];
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const ids = yield* IdAllocator.IdAllocatorV2;
+        const threadId = ThreadId.make("thread169-toggle");
+        const providerSessionId = ProviderSessionId.make("session169-toggle");
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const providerThread = makeProviderThread({
+          idAllocator: ids,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        const appThread = { id: threadId } as ProviderAdapterV2TurnInput["appThread"];
+        for (const [ordinal, contents, expected] of [
+          [1, '{"preferBridgetDelegation":false}', "off"],
+          [2, '{"preferBridgetDelegation":true}', "prefer"],
+          [3, '{"preferBridgetDelegation":false}', "off"],
+          [4, '{"preferBridgetDelegation":', "blocked"],
+          [5, "{}", "off"],
+        ] as const) {
+          yield* writeFileStringAtomically({ filePath: config.settingsPath, contents });
+          yield* changes.pipe(Stream.runHead, Effect.timeout("2 seconds"));
+          const runId = RunId.make("run169-" + ordinal);
+          yield* runtime.startTurn({
+            appThread,
+            threadId,
+            providerThread,
+            runId,
+            runOrdinal: ordinal,
+            providerTurnOrdinal: ordinal,
+            attemptId: ids.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+            rootNodeId: ids.derive.rootNode({ runId }),
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: yield* ids.allocate.message({ threadId, ordinal }),
+              text: "Continue",
+              attachments: [],
+            },
+            modelSelection,
+            runtimePolicy,
+          });
+          assert.equal(observed.at(-1)?.preference, expected);
+          if (expected !== "off") assert.include(observed.at(-1)!.text, "preference: blocked");
+          else {
+            assert.notInclude(observed.at(-1)!.text, "preference: blocked");
+            if (!configureMcp)
+              assert.include(observed.at(-1)!.text, "preference is off for this turn");
+          }
+        }
+        assert.equal((yield* Ref.get(state)).openCount, 1);
+        for (const turn of observed) assert.strictEqual(turn.config, observed[0]!.config);
+        if (!configureMcp) assert.isUndefined(observed[0]!.config);
+        assert.equal(yield* fs.readFileString(config.settingsPath), "{}");
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            configureMcp,
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+            onStartTurn: (input) =>
+              Effect.gen(function* () {
+                const config = McpProviderSession.readMcpProviderSession(input.threadId);
+                const params = yield* buildCodexTurnStartParams({
+                  nativeThreadId: "native169",
+                  codexInput: [{ type: "text", text: input.message.text }],
+                  modelSelection: input.modelSelection,
+                  runtimePolicy: input.runtimePolicy,
+                  hasT3Mcp: config !== undefined,
+                  hasBridgetMcp: false,
+                  bridgetDelegationPreference: input.bridgetDelegationPreference,
+                }).pipe(Effect.orDie);
+                observed.push({
+                  text: Object.entries(params.additionalContext ?? {})
+                    .filter(([key]) => key.startsWith("t3_code_orchestration_"))
+                    .map(([, entry]) => entry.value)
+                    .join("\n"),
+                  preference: input.bridgetDelegationPreference,
+                  config,
+                });
+              }),
+          }),
+        ),
+      );
+    }).pipe(
+      Effect.scoped,
+      TestClock.withLive,
+      Effect.provide(
+        ServerSettings.layer.pipe(
+          Layer.provide(ManagedPolicy.layerTest()),
+          Layer.provide(ServerSecretStore169.layer),
+          Layer.provide(SqlitePersistence.layerMemory),
+          Layer.provideMerge(
+            ServerConfig169.layerTest(process.cwd(), { prefix: "t3-manager169-" }),
+          ),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
 );
 
 // Device instructions reach delegated children only because their own sessions hold `device`.

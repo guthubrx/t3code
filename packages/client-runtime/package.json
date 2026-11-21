@@ -55,6 +55,10 @@
       "types": "./src/modelSearch.ts",
       "default": "./src/modelSearch.ts"
     },
+    "./bridget-journal-presentation": {
+      "types": "./src/bridgetJournalPresentation.ts",
+      "default": "./src/bridgetJournalPresentation.ts"
+    },
     "./image-attachment-size": {
       "types": "./src/imageAttachmentSize.ts",
       "default": "./src/imageAttachmentSize.ts"

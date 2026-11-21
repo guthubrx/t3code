@@ -210,6 +210,399 @@ export function workEntryDisplayLabel(
   return `${heading.charAt(0).toUpperCase()}${heading.slice(1)}`;
 }
 
+const BRIDGET_ENVELOPE_HEADING =
+  /^(?:💬 Message Bridget de [^\r\n]+ \(id [^()\r\n]+\) :|🔔 Notification Bridget \(id [^()\r\n]+\) :|📥 [1-9]\d* messages Bridget groupés dans ce tour \(reply=no\) :|🧵 Sollicitation Bridget dans le fil [^()\r\n]+ \(nouveautés jusqu'à [1-9]\d*, id [^()\r\n]+\) :|🔔 [1-9]\d* notifications Bridget groupées dans ce tour :)\r?\n\r?\n/;
+const BRIDGET_DIRECT_BATCH_HEADING =
+  /^📥 [1-9]\d* messages Bridget groupés dans ce tour \(reply=no\) :(\r?\n)\1/;
+const BRIDGET_UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+
+function bridgetRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function bridgetHasError(record: Record<string, unknown>): boolean {
+  return (
+    record.error != null ||
+    [record.isError, record.is_error].some((flag) => flag !== undefined && flag !== false)
+  );
+}
+
+function bridgetSendReceiptValid(value: unknown): boolean {
+  const result = bridgetRecord(value);
+  if (!result || bridgetHasError(result)) return false;
+  // At most two representations: structured status and one text JSON receipt.
+  const statuses: string[] = [];
+  if (result.structuredContent !== undefined) {
+    const structured = bridgetRecord(result.structuredContent);
+    if (!structured || typeof structured.status !== "string" || bridgetHasError(structured))
+      return false;
+    statuses.push(structured.status);
+  }
+  if (result.content !== undefined) {
+    let text: unknown = result.content;
+    if (Array.isArray(text)) {
+      if (text.length !== 1) return false;
+      const block = bridgetRecord(text[0]);
+      if (!block || block.type !== "text") return false;
+      text = block.text;
+    }
+    if (typeof text !== "string") return false;
+    let receipt;
+    try {
+      receipt = bridgetRecord(JSON.parse(text));
+    } catch {
+      return false;
+    }
+    if (!receipt || typeof receipt.status !== "string" || bridgetHasError(receipt)) return false;
+    statuses.push(receipt.status);
+  }
+  return (
+    statuses.length > 0 &&
+    statuses.every((status) => status === "accepted" || status === "in_flight") &&
+    statuses.every((status) => status === statuses[0])
+  );
+}
+
+/** Presentation only, never proof of delivery. Time and space O(s+r):
+ * s is recipient length, r is receipt JSON length; the status list has at most two items. */
+export function projectBridgetSend(
+  entry: Pick<WorkLogEntry, "structuredPayload" | "toolData" | "tone" | "toolLifecycleStatus"> & {
+    readonly itemType?: WorkLogEntry["itemType"] | "mcp_tool_call";
+  },
+): { recipient: string; recipientLabel: string } | null {
+  const item = entry.structuredPayload;
+  if (item?.type === "dynamic_tool") {
+    if (
+      (item.toolName !== "bridget.bridget_send" &&
+        item.toolName !== "mcp__bridget__bridget_send") ||
+      (item.status !== "running" && item.status !== "completed") ||
+      item.outputOmitted
+    )
+      return null;
+    const output = bridgetRecord(item.output);
+    return projectBridgetSend({
+      itemType: "mcp_tool_call",
+      tone: entry.tone,
+      toolLifecycleStatus: item.status === "running" ? "inProgress" : "completed",
+      toolData: {
+        toolName: "mcp__bridget__bridget_send",
+        input: item.input,
+        ...(item.output === undefined
+          ? {}
+          : {
+              result:
+                output && ("content" in output || "structuredContent" in output)
+                  ? output
+                  : output
+                    ? { structuredContent: output }
+                    : { content: item.output },
+            }),
+      },
+    });
+  }
+  if (
+    entry.itemType !== "mcp_tool_call" ||
+    entry.tone === "error" ||
+    (entry.toolLifecycleStatus !== undefined &&
+      entry.toolLifecycleStatus !== "inProgress" &&
+      entry.toolLifecycleStatus !== "completed")
+  )
+    return null;
+  const data = bridgetRecord(entry.toolData);
+  if (!data || bridgetHasError(data)) return null;
+  if (data.status !== undefined && data.status !== "inProgress" && data.status !== "completed")
+    return null;
+  const codex =
+    data.type === "mcpToolCall" && data.server === "bridget" && data.tool === "bridget_send";
+  const claude = data.toolName === "mcp__bridget__bridget_send";
+  if (codex === claude) return null;
+  if (codex && data.toolName !== undefined) return null;
+  if (claude && (data.type !== undefined || data.server !== undefined || data.tool !== undefined))
+    return null;
+  const parameters = bridgetRecord(codex ? data.arguments : data.input);
+  if (
+    !parameters ||
+    typeof parameters.body !== "string" ||
+    typeof parameters.to !== "string" ||
+    !parameters.to.trim() ||
+    /[\r\n]/.test(parameters.to)
+  )
+    return null;
+  if (data.result === undefined || data.result === null) {
+    if (entry.toolLifecycleStatus !== "inProgress") return null;
+  } else if (!bridgetSendReceiptValid(data.result)) return null;
+  const recipient = parameters.to;
+  return {
+    recipient,
+    recipientLabel: new RegExp(`^${BRIDGET_UUID}$`, "i").test(recipient)
+      ? `${recipient.slice(0, 8)}…`
+      : recipient,
+  };
+}
+const BRIDGET_NO_REPLY_NOTICE =
+  "Pas d'accusé de réception : n'envoie aucun « bien reçu », même pour annoncer ton silence. Ce n'est pas une absence de tâche : si ce message demande une action, fais-la. Ta réponse finale ne sera pas relayée ; pour transmettre un résultat à l'expéditeur, fais un nouvel envoi Bridget.";
+const BRIDGET_OBSERVATION_NOTICE =
+  "Pas d'accusé de réception à envoyer. Agis seulement si ce fait change ce que tu dois faire ; informe l'utilisateur si utile.";
+const BRIDGET_THREAD_NOTICE =
+  "Consulte ce fil avec l'outil bridget_thread (read, puis ack) ; publie dans le fil si utile (post). Ne fais pas de réponse directe à cette alerte : le pont ne relaie pas ta réponse finale.";
+const BRIDGET_BATCH_NOTICE =
+  "Pas d'accusé de réception pour ces messages : n'envoie aucun « bien reçu ». Ce n'est pas une absence de tâche : si un message demande une action, fais-la. Le pont ne relaie pas ta réponse finale pour ce tour ; pour transmettre un résultat à un expéditeur, fais un nouvel envoi Bridget.";
+const BRIDGET_OBSERVATIONS_NOTICE =
+  "Pas d'accusé de réception à envoyer. Agis seulement si ces faits changent ce que tu dois faire ; informe l'utilisateur si utile.";
+
+export interface BridgetEnvelopePresentation {
+  label: string;
+  senderIdentity?: string;
+  kind: string;
+  readableText: string;
+  isDirectBatch?: true;
+  messages?: ReadonlyArray<{ key: string; label: string; text: string; preview: string }>;
+}
+
+// Presentation only, never proof of origin. O(1): inspect at most 1024 characters.
+export function hasBridgetEnvelopeHeading(text: string): boolean {
+  return BRIDGET_ENVELOPE_HEADING.test(text.slice(0, 1024));
+}
+
+// Copy may inspect a complete canonical heading; this never opts text into compact rendering.
+export function hasBridgetDirectBatchHeading(text: string): boolean {
+  return BRIDGET_DIRECT_BATCH_HEADING.test(text);
+}
+
+function removeBridgetTransportSuffix(body: string, suffix: string): string {
+  // Unknown, modified or non-final instructions stay visible. The raw text is never changed.
+  for (const candidate of [suffix.replaceAll("\n", "\r\n"), suffix]) {
+    if (body.endsWith(candidate)) return body.slice(0, -candidate.length);
+  }
+  return body;
+}
+
+function bridgetSenderLabel(sender: string): string {
+  return sender
+    .replace(/ \(via sous-agent (?:codex|claude|cursor) [0-9a-fA-F]{16}\)$/, "")
+    .replace(new RegExp(` \\(${BRIDGET_UUID}\\)$`, "i"), "");
+}
+
+function projectBridgetBatchMembers(
+  body: string,
+  total: number,
+  newline: string,
+): BridgetEnvelopePresentation["messages"] {
+  if (!Number.isSafeInteger(total) || total < 1) return undefined;
+  const messages: NonNullable<BridgetEnvelopePresentation["messages"]>[number][] = [];
+  // Inspect each candidate once. Even malformed lookalikes must force a lossless fallback.
+  let previous: { end: number; key: string; label: string } | undefined;
+  const addBody = (end: number, final: boolean): boolean => {
+    if (!previous) return false;
+    const text = body.slice(previous.end, end);
+    const separator = final ? newline : newline + newline;
+    if (!text.endsWith(separator)) return false;
+    const memberText = text.slice(0, -separator.length);
+    let preview = "";
+    let length = 0;
+    for (const character of memberText) {
+      if (length++ === 120) break;
+      preview += character;
+    }
+    messages.push({ key: previous.key, label: previous.label, text: memberText, preview });
+    return true;
+  };
+  for (const candidate of body.matchAll(/^──[^\r\n]*(?:\r?\n|$)/gm)) {
+    if (candidate[0].length > 1024) return undefined;
+    const marker = /^── ([1-9]\d*)\/([1-9]\d*) — de ([^\r\n]+) \(id ([^()\r\n]+)\) ──(\r?\n)$/.exec(
+      candidate[0],
+    );
+    if (!marker || marker[5] !== newline || !marker[3]!.trim()) return undefined;
+    if (previous ? !addBody(candidate.index, false) : candidate.index !== 0) return undefined;
+    if (Number(marker[1]) !== messages.length + 1 || Number(marker[2]) !== total) return undefined;
+    const label = bridgetSenderLabel(marker[3]!);
+    if (!label.trim()) return undefined;
+    previous = { end: candidate.index + candidate[0].length, key: marker[1]!, label };
+  }
+  if (!addBody(body.length, true) || messages.length !== total) return undefined;
+  return messages;
+}
+
+export function projectBridgetEnvelope(text: string): BridgetEnvelopePresentation | null {
+  const match = BRIDGET_ENVELOPE_HEADING.exec(text.slice(0, 1024));
+  if (!match) return null;
+  const heading = match[0];
+  const body = text.slice(heading.length);
+  const direct = /^💬 Message Bridget de (.+) \(id ([^()\r\n]+)\) :/.exec(heading);
+  if (direct) {
+    // The daemon emits only these providers and a validated 16-hex opaque child reference.
+    const sender = direct[1]!.replace(
+      / \(via sous-agent (?:codex|claude|cursor) [0-9a-fA-F]{16}\)$/,
+      "",
+    );
+    const identity = new RegExp(`(?:^|\\()(${BRIDGET_UUID})\\)?$`, "i").exec(sender)?.[1];
+    const label = new RegExp(`^${BRIDGET_UUID}$`, "i").test(sender)
+      ? "Bridget"
+      : bridgetSenderLabel(direct[1]!);
+    const noReply = direct[2]!.endsWith(", reply=no");
+    const replyNotice = identity
+      ? // oxlint-disable-next-line t3code/no-em-dash-copy -- matches the existing daemon protocol heading verbatim for projection
+        `— Réponds dans ce tour : Bridget transmettra ta réponse finale à ${identity}. Elle reste aussi affichée à l'utilisateur dans ce fil : commence-la par « ↪ Réponse à ${identity} (relayée par Bridget) : » pour qu'il sache qu'elle ne lui est pas adressée.`
+      : null;
+    return {
+      label,
+      ...(identity ? { senderIdentity: identity } : {}),
+      kind: noReply ? "Message" : "Réponse attendue",
+      readableText:
+        noReply || replyNotice
+          ? removeBridgetTransportSuffix(
+              body,
+              `\n\n${noReply ? BRIDGET_NO_REPLY_NOTICE : replyNotice}`,
+            )
+          : body,
+    };
+  }
+  if (heading.startsWith("🧵")) {
+    const metadata = /^Titre du fil Bridget : ([^\r\n]+)\r?\n\r?\n/.exec(body.slice(0, 1024));
+    let label = "Fil partagé";
+    let readableText = body;
+    if (metadata) {
+      try {
+        const title: unknown = JSON.parse(metadata[1]!);
+        if (
+          typeof title === "string" &&
+          title.trim().length > 0 &&
+          [...title].length <= 200 &&
+          !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(title)
+        ) {
+          label = title;
+          readableText = body.slice(metadata[0].length);
+        }
+      } catch {
+        // A malformed or future metadata format remains part of the readable body.
+      }
+    }
+    return {
+      label,
+      kind: "Nouveautés",
+      readableText: removeBridgetTransportSuffix(readableText, `\n\n${BRIDGET_THREAD_NOTICE}`),
+    };
+  }
+  const batch = /^(?:📥|🔔) ([1-9]\d*) (messages|notifications) Bridget group(?:és|ées) /.exec(
+    heading,
+  );
+  if (batch) {
+    const readableText = removeBridgetTransportSuffix(
+      body,
+      `\n${batch[2] === "messages" ? BRIDGET_BATCH_NOTICE : BRIDGET_OBSERVATIONS_NOTICE}`,
+    );
+    const directBatchHeading =
+      batch[2] === "messages" ? BRIDGET_DIRECT_BATCH_HEADING.exec(heading) : null;
+    const messages = directBatchHeading
+      ? projectBridgetBatchMembers(readableText, Number(batch[1]), directBatchHeading[1]!)
+      : undefined;
+    return {
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- Proper product name
+      label: "Bridget",
+      kind: `${batch[1]} ${batch[2]}`,
+      readableText,
+      ...(batch[2] === "messages" ? { isDirectBatch: true } : {}),
+      ...(messages ? { messages } : {}),
+    };
+  }
+  return {
+    // oxlint-disable-next-line t3code/no-untranslated-copy -- Proper product name
+    label: "Bridget",
+    kind: "Notification",
+    readableText: removeBridgetTransportSuffix(body, `\n\n${BRIDGET_OBSERVATION_NOTICE}`),
+  };
+}
+
+const BRIDGET_REPLY_HEADING = new RegExp(
+  `^↪ Réponse à (${BRIDGET_UUID.replaceAll("a-f", "a-fA-F")}) \\(relayée par Bridget\\) :(\\r?\\n)\\2`,
+);
+const BRIDGET_USER_NOTE = /^(?:Résumé pour toi|Pour toi) :|^\*\*(?:Résumé pour toi|Pour toi) :\*\*/;
+
+/** Strict presentation hint, not proof of origin or delivery. O(n) time and space. */
+export function projectBridgetReply(text: string): {
+  recipient: string;
+  agentText: string;
+  userText: string | null;
+} | null {
+  const heading = BRIDGET_REPLY_HEADING.exec(text.slice(0, 1024));
+  if (!heading) return null;
+  const lines = text.split("\n");
+  let offset = 0;
+  const offsets: number[] = [];
+  let fence: string | null = null;
+  let boundary: number | null = null;
+  let crossBoundaryMarkdown = false;
+  for (const [index, raw] of lines.entries()) {
+    offsets.push(offset);
+    offset += raw.length + 1;
+    const line = raw.replace(/\r$/, "");
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (marker) {
+      if (!fence && marker[1]![0] === "`" && marker[2]!.includes("`")) return null;
+      if (!fence) fence = marker[1]!;
+      else if (
+        marker[1]![0] === fence[0] &&
+        marker[1]!.length >= fence.length &&
+        !marker[2]!.trim()
+      )
+        fence = null;
+      continue;
+    }
+    // References cross blocks and escape labels. Keep bracket-bearing mixed
+    // replies native instead of implementing a second Markdown parser.
+    if (!fence && (line.includes("[") || /<!--|<\/?[A-Za-z][\w-]*(?=[\s/>])/.test(line)))
+      crossBoundaryMarkdown = true;
+    if (!fence && /(?:Résumé\s+pour\s+toi|Pour\s+toi)/i.test(line) && !BRIDGET_USER_NOTE.test(line))
+      return null;
+    if (fence || !BRIDGET_USER_NOTE.test(line)) continue;
+    if (
+      boundary !== null ||
+      index < 3 ||
+      lines[index - 1]!.replace(/\r$/, "") !== "" ||
+      lines[index - 2]!.replace(/\r$/, "") !== "---" ||
+      lines[index - 3]!.replace(/\r$/, "") !== ""
+    )
+      return null;
+    boundary = index;
+  }
+  if (fence || (boundary !== null && crossBoundaryMarkdown)) return null;
+  return {
+    recipient: heading[1]!,
+    agentText:
+      boundary === null ? text : text.slice(0, offsets[boundary - 2]).replace(/\r?\n\r?\n$/, ""),
+    userText: boundary === null ? null : text.slice(offsets[boundary]),
+  };
+}
+
+/** Snapshot labels for each reply from earlier direct envelopes only. O(n) traversal. */
+export function bridgetReplyLabels(
+  entries: ReadonlyArray<TimelineEntry>,
+): ReadonlyMap<string, string> {
+  const senders = new Map<string, string>();
+  const labels = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.kind !== "message") continue;
+    if (entry.message.role === "user") {
+      if (!entry.message.text.startsWith("💬 Message Bridget de ")) continue;
+      const envelope = projectBridgetEnvelope(entry.message.text);
+      if (
+        envelope?.senderIdentity &&
+        envelope.label !== "Bridget" &&
+        envelope.label.toLowerCase() !== envelope.senderIdentity.toLowerCase()
+      )
+        senders.set(envelope.senderIdentity.toLowerCase(), envelope.label);
+    } else if (entry.message.role === "assistant") {
+      const heading = BRIDGET_REPLY_HEADING.exec(entry.message.text.slice(0, 1024));
+      const label = heading ? senders.get(heading[1]!.toLowerCase()) : undefined;
+      if (label) labels.set(entry.message.id, label);
+    }
+  }
+  return labels;
+}
+
+/** The trimmed thread id a `t3_thread_read` call targets, or null for any other entry. */
 export function threadReadTargetId(entry: Pick<WorkLogEntry, "structuredPayload">) {
   const item = entry.structuredPayload;
   if (item?.type !== "dynamic_tool") return null;
@@ -304,6 +697,10 @@ export function workEntryIsVisibleInGroup(
   expandedToolGroupEntry = false,
 ): boolean {
   if (entry.itemType === "reasoning") return Boolean(entry.detail?.trim());
+  // An imported invocation can be observed without a recorded outcome.
+  // Keep it visible and neutral; do not turn an unknown result into success.
+  if (entry.toolLifecycleStatus === "idle" && entry.projectedItem?.item.startedAt != null)
+    return true;
   return (
     (expandedToolGroupEntry &&
       (entry.toolLifecycleStatus === "inProgress" ||
@@ -1074,6 +1471,9 @@ function deriveTurnFolds(input: {
   timelineEntries: ReadonlyArray<TimelineEntry>;
   terminalAssistantMessageIds: ReadonlySet<string>;
   latestRun: TimelineLatestRun | null;
+  turnTimingByRunId?:
+    | ReadonlyMap<RunId, { startedAt: string | null; completedAt: string | null }>
+    | undefined;
   unfoldedRunIds: ReadonlySet<RunId>;
   runlessWorkActive: boolean;
   liveSubagentEntryIds: ReadonlySet<string>;
@@ -1251,14 +1651,21 @@ function deriveTurnFolds(input: {
     const lastTurnEntry =
       group.entries.findLast((entry) => !lateSubagentIds.has(entry.id)) ?? lastEntry;
     const lastEntryEnd = timelineEntryEnd(lastTurnEntry);
+    const timing = input.turnTimingByRunId?.get(runId);
     const elapsedMs =
-      input.latestRun?.runId === runId && input.latestRun.startedAt && input.latestRun.completedAt
-        ? computeElapsedMs(input.latestRun.startedAt, input.latestRun.completedAt)
-        : computeElapsedMs(
-            group.startBoundary ?? firstEntry.createdAt,
-            maxIsoTimestamp(group.terminalEntry?.message.updatedAt ?? null, lastEntryEnd) ??
-              lastEntryEnd,
-          );
+      timing !== undefined
+        ? timing.startedAt !== null && timing.completedAt !== null
+          ? computeElapsedMs(timing.startedAt, timing.completedAt)
+          : null
+        : input.latestRun?.runId === runId &&
+            input.latestRun.startedAt &&
+            input.latestRun.completedAt
+          ? computeElapsedMs(input.latestRun.startedAt, input.latestRun.completedAt)
+          : computeElapsedMs(
+              group.startBoundary ?? firstEntry.createdAt,
+              maxIsoTimestamp(group.terminalEntry?.message.updatedAt ?? null, lastEntryEnd) ??
+                lastEntryEnd,
+            );
     const { resolve } = input;
     const duration = elapsedMs !== null ? formatDuration(elapsedMs, resolve) : null;
     const label = isLatestInterruptedTurn
@@ -1579,6 +1986,7 @@ function deriveTimelineTurnFolds(
     MessagesTimelineRowsInput,
     | "timelineEntries"
     | "latestRun"
+    | "turnTimingByRunId"
     | "isWorking"
     | "runlessWorkActive"
     | "runningRunId"
@@ -1599,6 +2007,7 @@ function deriveTimelineTurnFolds(
     timelineEntries,
     terminalAssistantMessageIds: deriveTerminalAssistantMessageIds(timelineEntries),
     latestRun: input.latestRun ?? null,
+    turnTimingByRunId: input.turnTimingByRunId,
     unfoldedRunIds: new Set([...activeVisualResponseRunIds, ...failedRunIds]),
     runlessWorkActive: input.isWorking && input.runlessWorkActive === true,
     liveSubagentEntryIds: liveSubagentCardEntryIds(timelineEntries),
@@ -1612,6 +2021,10 @@ export function deriveMessagesTimelineRows(
     timelineEntries: ReadonlyArray<TimelineEntry>;
     pendingApprovalRequestIds?: ReadonlySet<RuntimeRequestId>;
     latestRun?: TimelineLatestRun | null;
+    /** Authoritative timing for imported turns. Null means timing is not known. */
+    turnTimingByRunId?:
+      | ReadonlyMap<RunId, { startedAt: string | null; completedAt: string | null }>
+      | undefined;
     runningRunId?: RunId | null;
     expandedRunIds?: ReadonlySet<RunId>;
     expandedAttemptIds?: ReadonlySet<RunAttemptId>;
@@ -1688,6 +2101,7 @@ export function deriveMessagesTimelineRows(
           timelineEntries: timelineEntries,
           terminalAssistantMessageIds,
           latestRun: input.latestRun ?? null,
+          turnTimingByRunId: input.turnTimingByRunId,
           unfoldedRunIds: new Set([...activeVisualResponseRunIds, ...failedRunIds]),
           runlessWorkActive,
           liveSubagentEntryIds,
@@ -2528,6 +2942,7 @@ export function timelineTurnFoldRunIdsByEntryId(
     MessagesTimelineRowsInput,
     | "timelineEntries"
     | "latestRun"
+    | "turnTimingByRunId"
     | "isWorking"
     | "runlessWorkActive"
     | "runningRunId"

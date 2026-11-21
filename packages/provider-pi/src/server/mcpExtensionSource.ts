@@ -1,5 +1,5 @@
 // No T3 imports inside the string; resolve Pi and typebox from the user's Pi install.
-import { T3_CODE_ORCHESTRATION_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { t3OrchestrationInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 
 export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
@@ -7,6 +7,7 @@ export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
 export const T3_MCP_URL_ENV = "T3_MCP_URL";
 export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
 export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
+export const PI_DELEGATION_POLICY_COMMAND = "t3-bridget-policy";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
 export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
 
@@ -24,7 +25,25 @@ const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
-const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
+const POLICY_COMMAND = ${JSON.stringify(PI_DELEGATION_POLICY_COMMAND)};
+const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify({
+  off: t3OrchestrationInstructions().trim(),
+  prefer: t3OrchestrationInstructions({
+    bridgetDelegationPreference: "prefer",
+    hasBridgetMcp: false,
+  }).trim(),
+  blocked: t3OrchestrationInstructions({
+    bridgetDelegationPreference: "blocked",
+    hasBridgetMcp: false,
+  }).trim(),
+})};
+const BLOCKED_WITHOUT_T3 = ${JSON.stringify(
+  t3OrchestrationInstructions({
+    bridgetDelegationPreference: "blocked",
+    hasBridgetMcp: false,
+    hasT3Mcp: false,
+  }).trim(),
+)};
 const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
 const PROTOCOL = "2025-06-18";
@@ -257,15 +276,21 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // replacement reruns this factory without project_trust, and T3 drops notices outside a turn,
   // so check each session's first turn. An explicit --no-approve is deliberate and stays quiet.
   let projectTrustChecked = false;
-  pi.on("before_agent_start", (_event, ctx) => {
+  const checkProjectTrust = (ctx: ExtensionContext) => {
     if (projectTrustChecked) return;
     projectTrustChecked = true;
-    if (ctx.isProjectTrusted() || process.argv.some((arg) => arg === "--no-approve" || arg === "-na")) return;
+    if (
+      typeof ctx?.isProjectTrusted !== "function" ||
+      ctx.isProjectTrusted() ||
+      process.argv.some((arg) => arg === "--no-approve" || arg === "-na")
+    ) {
+      return;
+    }
     ctx.ui.notify(
       \`Pi did not load project settings, extensions, skills, prompts, MCP servers or system prompt files for \${ctx.cwd} because the folder is not trusted. To load them, run the configured Pi binary there with the same PI_CODING_AGENT_DIR (if set), trust the folder or its parent with /trust, then start a new thread in that same worktree. To trust every project, add --approve to Pi's launch arguments in T3 Code settings; to keep them off without this notice, add --no-approve.\`,
       "warning",
     );
-  });
+  };
 
   // Keep skill chips in the request. Pi expands only one leading /skill:
   // command, so use its own frontmatter loader for every selected chip here.
@@ -383,6 +408,36 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
 
   const endpoint = env(URL_ENV);
   const token = env(TOKEN_ENV);
+  let reconcileBeforeAgentStart: (ctx: Pick<ExtensionContext, "model">) => void = () => undefined;
+  let delegationPolicy: "off" | "prefer" | "blocked" = "blocked";
+  pi.registerCommand(POLICY_COMMAND, {
+    description: "Private T3 delegation guidance control",
+    handler: async (args, ctx) => {
+      const match = /^(off|prefer|blocked) ([0-9a-f]{16})$/.exec(args);
+      if (match === null) throw new Error("Invalid T3 delegation policy control.");
+      delegationPolicy = match[1] as "off" | "prefer" | "blocked";
+      // Pi reports handled even when a command throws: only this post-assignment receipt proves success.
+      ctx.ui.setStatus(POLICY_COMMAND + ":" + match[2], delegationPolicy);
+    },
+  });
+  pi.on("before_agent_start", (event, ctx) => {
+    checkProjectTrust(ctx);
+    reconcileBeforeAgentStart(ctx);
+    const hasT3 = endpoint !== undefined && token !== undefined;
+    const guidance =
+      delegationPolicy === "off" && !hasT3
+        ? undefined
+        : !hasT3
+          ? BLOCKED_WITHOUT_T3
+          : ORCHESTRATION_INSTRUCTIONS[delegationPolicy] + "\\n\\n" + PULL_REQUEST_LINKING_INSTRUCTIONS;
+    const sections = event.systemPromptOptions?.sections;
+    if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
+      if (guidance === undefined) delete sections.t3_code_orchestration;
+      else sections.t3_code_orchestration = guidance;
+      return undefined;
+    }
+    return { systemPrompt: guidance === undefined ? event.systemPrompt : event.systemPrompt + "\\n\\n" + guidance };
+  });
   if (endpoint === undefined || token === undefined) {
     pi.on("session_start", async (_event, ctx) => {
       ctx.ui.notify(
@@ -513,6 +568,8 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     if (added.length > 0 || kept.length !== loaded.length) pi.setActiveTools([...kept, ...added]);
   };
 
+  reconcileBeforeAgentStart = reconcileDiscovery;
+
   // Tree navigation restores its saved loadout after session_start.
   pi.on("session_tree", (_event, ctx) => reconcileDiscovery(ctx));
   pi.on("model_select", (_event, ctx) => reconcileDiscovery(ctx));
@@ -524,19 +581,6 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       const message = error instanceof Error ? error.message : String(error);
       ctx.ui.notify(\`t3-code MCP unavailable: \${message}\`, "warning");
     }
-  });
-
-  // Keep guidance in the system prompt so leading slash commands still expand.
-  pi.on("before_agent_start", (event, ctx) => {
-    reconcileDiscovery(ctx);
-    const instructions = ORCHESTRATION_INSTRUCTIONS + "\\n\\n" + PULL_REQUEST_LINKING_INSTRUCTIONS;
-    const sections = event.systemPromptOptions?.sections;
-    if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
-      // A full prompt override bypasses Pi's later section rendering.
-      sections.t3_code_orchestration = instructions;
-      return undefined;
-    }
-    return { systemPrompt: event.systemPrompt + "\\n\\n" + instructions };
   });
 }
 `;

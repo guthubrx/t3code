@@ -1,6 +1,10 @@
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
+import {
+  projectBridgetTimeline,
+  type BridgetTimelinePresentation,
+} from "./chat/BridgetTimeline.logic";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
@@ -202,6 +206,10 @@ import {
 } from "../previewMiniPlayerStore";
 import { threadPullRequestPanelTarget } from "./pullRequest/pullRequestDetail.logic";
 import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialog";
+import { BridgetPanel } from "./BridgetPanel";
+import { BridgetLineageSubscription, BridgetTaskJournal } from "./BridgetTaskJournal";
+import { useBridgetComposer } from "./chat/useBridgetComposer";
+import { Button } from "./ui/button";
 import { GuestPendingMessages } from "./chat/GuestShareControls";
 import { useDeviceState } from "~/state/device";
 import { BranchToolbar, type BranchToolbarHandle } from "./BranchToolbar";
@@ -293,7 +301,7 @@ import {
   useThreadCheckpointSummaries,
 } from "../state/entities";
 import { useEnvironmentShellHasSnapshot } from "../state/shell";
-import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
+import { ChatComposer, type ChatComposerHandle, type ChatComposerProps } from "./chat/ChatComposer";
 import { DraftHeroHeadline } from "./chat/DraftHeroHeadline";
 import { ExpandedImageDialogHost, openExpandedImagePreview } from "./chat/ExpandedImageDialog";
 import {
@@ -467,7 +475,7 @@ export default function ChatView(props: ChatViewProps) {
   } = props;
   const embedded = parentPanel !== undefined;
   const panelHostShell = useQuietThreadShell(parentPanel?.hostRef ?? null);
-  const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const hasOperateThreadScope = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const draftId = routeKind === "draft" ? props.draftId : null;
   const handleNewThread = useNewThreadHandler();
@@ -538,6 +546,8 @@ export default function ChatView(props: ChatViewProps) {
           updatedAt: fallbackUpdatedAt,
           lastVisitedAt: fallbackLastVisitedAt,
         });
+  const canOperateThread =
+    hasOperateThreadScope && serverThread?.source.bridgetTaskRef === undefined;
   const promptRef = useRef("");
   const localComposerRef = useRef<ChatComposerHandle | null>(null);
   const composerRef = useComposerHandleContext() ?? localComposerRef;
@@ -868,6 +878,35 @@ export default function ChatView(props: ChatViewProps) {
   const providerSubagentStatus =
     serverProjection === null ? null : deriveProviderSubagentStatus(serverProjection);
   const sideThreadKind = serverThread === null ? null : sideThreadKindOf(serverThread.source);
+  const isBridgetSubagent = serverThread?.source.bridgetTaskRef !== undefined;
+  const bridgetComposer = useBridgetComposer({
+    environmentId,
+    threadRef: routeThreadRef,
+    thread: serverProjection?.thread ?? null,
+  });
+  const [bridgetPresentation, setBridgetPresentation] = useState<{
+    threadId: ThreadId;
+    timeline: BridgetTimelinePresentation;
+  } | null>(null);
+  const visibleBridgetTimeline =
+    isBridgetSubagent &&
+    bridgetPresentation !== null &&
+    bridgetPresentation.threadId === activeThread?.id
+      ? bridgetPresentation.timeline
+      : null;
+  const publishBridgetTimeline = useStableCallback(
+    (
+      projection: Parameters<typeof projectBridgetTimeline>[0],
+      sourceThread: Parameters<typeof projectBridgetTimeline>[1],
+      result: string | null,
+    ) => {
+      if (sourceThread.id !== activeThread?.id) return;
+      setBridgetPresentation({
+        threadId: sourceThread.id,
+        timeline: projectBridgetTimeline(projection, sourceThread, result),
+      });
+    },
+  );
   const isProviderSubagent =
     sideThreadKind !== null && sideThreadComposer(sideThreadKind) === "read-only";
   const supportsProviderSwitchingViaHandoff = threadSupportsProviderHandoff(serverProjection);
@@ -1633,7 +1672,9 @@ export default function ChatView(props: ChatViewProps) {
   // The structure has no assistant or reasoning text, so those rows stay out of
   // ChatView's own entries (anchoring, rewind, prompt history); ThreadTimeline
   // renders every row from the live turn items.
-  const serverTimelineRows = serverVisibleTurnItems.filter(isCompleteTurnItemRow);
+  const serverTimelineRows = (
+    visibleBridgetTimeline?.importedTurnItems ?? serverVisibleTurnItems
+  ).filter(isCompleteTurnItemRow);
   const hasStreamedTimelineRows =
     isServerThread && serverTimelineRows.length !== serverVisibleTurnItems.length;
   const serverTimelineEntries = useIncrementalTimelineEntries(activeThreadKey, {
@@ -1839,8 +1880,8 @@ export default function ChatView(props: ChatViewProps) {
     (activeProject?.trackedFolders?.length ?? 0) > 0 ||
     turnDiffSummaries.some((summary) => summary.repositories !== undefined);
   // Provider-native subagents cannot take messages; approvals and questions go to the top-level parent.
-  const showProviderSubagentBar = isProviderSubagent;
-  const composerMounted = !showProviderSubagentBar;
+  const showProviderSubagentBar = isProviderSubagent || isBridgetSubagent;
+  const composerMounted = isBridgetSubagent || !showProviderSubagentBar;
   const providerSubagentModels = selectedProviderEntry?.models ?? EMPTY_PROVIDER_MODELS;
   // Providers can report dated model ids or aliases.
   const providerSubagentModelSlug = selectedProviderEntry
@@ -2231,10 +2272,14 @@ export default function ChatView(props: ChatViewProps) {
     routeThreadKey,
     activeThreadKey,
     isServerThread,
-    serverProjection,
+    importedContent: visibleBridgetTimeline?.importedTurnItems,
+    serverProjection:
+      visibleBridgetTimeline && serverProjection
+        ? { ...serverProjection, visibleTurnItems: visibleBridgetTimeline.importedTurnItems ?? [] }
+        : serverProjection,
     threadStatus,
-    activeActivityRun,
-    activeRunningTurnId,
+    activeActivityRun: visibleBridgetTimeline?.latestRun ?? activeActivityRun,
+    activeRunningTurnId: visibleBridgetTimeline?.runningRunId ?? activeRunningTurnId,
     timelineEntries,
     timelineAnchorMessageId,
     setTimelineAnchor,
@@ -3369,59 +3414,73 @@ export default function ChatView(props: ChatViewProps) {
     return embedded ? null : <NoActiveThreadState />;
   }
 
+  const bridgetAvailable = isServerThread && activeProject !== null;
+  const addBridgetSurface = () => {
+    if (activeThreadRef && bridgetAvailable)
+      useRightPanelStore.getState().open(activeThreadRef, "bridget");
+  };
   const rightPanelContent = activeThreadRef ? (
-    <RightPanelSurfaceContent
-      surface={renderedRightPanelSurface}
-      activeSurfaceId={activeRightPanelSurface?.id ?? null}
-      threadRef={activeThreadRef}
-      environmentId={activeThread.environmentId}
-      visible={rightPanelOpen}
-      composerDraftTarget={composerDraftTarget}
-      keybindings={keybindings}
-      configuredPreviewUrls={configuredPreviewUrls}
-      workspaceMutationId={workspaceMutationId}
-      workspaceRevision={workspaceRevision.revision}
-      getShortcutContext={getShortcutContextStable}
-      onSendAnnotation={sendPreviewAnnotationStable}
-      onCloseSurface={closeRightPanelSurface}
-      sideChatParentPanel={sideChatParentPanel}
-      terminal={{
-        launchContext: activeTerminalLaunchContext ?? null,
-        keybindings,
-        onAddTerminalContext: addTerminalContextToDraftStable,
-        onSplitTerminal: splitPanelTerminalStable,
-        onSplitTerminalVertical: splitPanelTerminalVerticalStable,
-        onNewTerminal: addTerminalSurfaceStable,
-        onActiveTerminalChange: activatePanelTerminalStable,
-        onCloseTerminal: closePanelTerminalStable,
-        splitShortcutLabel: splitTerminalShortcutLabel ?? undefined,
-        splitVerticalShortcutLabel: splitTerminalVerticalShortcutLabel ?? undefined,
-        newShortcutLabel: newTerminalShortcutLabel ?? undefined,
-        closeShortcutLabel: closeTerminalShortcutLabel ?? undefined,
-      }}
-      pullRequest={{
-        capabilityKnown: pullRequestsCapabilityKnown,
-        supported: supportsPullRequests,
-        projectId: activeThread.projectId,
-        pullRequests: visiblePullRequests,
-        linkedPullRequest: linkedThreadPullRequest,
-        branchPullRequest: activeThreadShell?.branchPullRequest ?? activeThread.branchPullRequest,
-        onBack:
-          pullRequestsSurfaceAvailable && visiblePullRequestCount > 1
-            ? addPullRequestsSurfaceStable
-            : undefined,
-      }}
-      issuesSupported={serverConfig?.environment.capabilities.issues === true}
-      files={{
-        projectId: activeProject?.id,
-        projectName: activeProject?.title ?? null,
-        workspaceRoot: activeWorkspaceRoot,
-        availableEditors,
-        pendingSurfaceIds: pendingFileSurfaceIds,
-        onOpenFile: openFileSurfaceStable,
-        onPendingChange: handleFilePendingChangeStable,
-      }}
-    />
+    renderedRightPanelSurface?.kind === "bridget" ? (
+      <BridgetPanel
+        environmentId={activeThreadRef.environmentId}
+        threadId={isServerThread ? activeThreadRef.threadId : null}
+        projectId={activeProject?.id ?? null}
+        visible={rightPanelOpen && activeRightPanelSurface?.kind === "bridget"}
+      />
+    ) : (
+      <RightPanelSurfaceContent
+        surface={renderedRightPanelSurface}
+        activeSurfaceId={activeRightPanelSurface?.id ?? null}
+        threadRef={activeThreadRef}
+        environmentId={activeThread.environmentId}
+        visible={rightPanelOpen}
+        composerDraftTarget={composerDraftTarget}
+        keybindings={keybindings}
+        configuredPreviewUrls={configuredPreviewUrls}
+        workspaceMutationId={workspaceMutationId}
+        workspaceRevision={workspaceRevision.revision}
+        getShortcutContext={getShortcutContextStable}
+        onSendAnnotation={sendPreviewAnnotationStable}
+        onCloseSurface={closeRightPanelSurface}
+        sideChatParentPanel={sideChatParentPanel}
+        terminal={{
+          launchContext: activeTerminalLaunchContext ?? null,
+          keybindings,
+          onAddTerminalContext: addTerminalContextToDraftStable,
+          onSplitTerminal: splitPanelTerminalStable,
+          onSplitTerminalVertical: splitPanelTerminalVerticalStable,
+          onNewTerminal: addTerminalSurfaceStable,
+          onActiveTerminalChange: activatePanelTerminalStable,
+          onCloseTerminal: closePanelTerminalStable,
+          splitShortcutLabel: splitTerminalShortcutLabel ?? undefined,
+          splitVerticalShortcutLabel: splitTerminalVerticalShortcutLabel ?? undefined,
+          newShortcutLabel: newTerminalShortcutLabel ?? undefined,
+          closeShortcutLabel: closeTerminalShortcutLabel ?? undefined,
+        }}
+        pullRequest={{
+          capabilityKnown: pullRequestsCapabilityKnown,
+          supported: supportsPullRequests,
+          projectId: activeThread.projectId,
+          pullRequests: visiblePullRequests,
+          linkedPullRequest: linkedThreadPullRequest,
+          branchPullRequest: activeThreadShell?.branchPullRequest ?? activeThread.branchPullRequest,
+          onBack:
+            pullRequestsSurfaceAvailable && visiblePullRequestCount > 1
+              ? addPullRequestsSurfaceStable
+              : undefined,
+        }}
+        issuesSupported={serverConfig?.environment.capabilities.issues === true}
+        files={{
+          projectId: activeProject?.id,
+          projectName: activeProject?.title ?? null,
+          workspaceRoot: activeWorkspaceRoot,
+          availableEditors,
+          pendingSurfaceIds: pendingFileSurfaceIds,
+          onOpenFile: openFileSurfaceStable,
+          onPendingChange: handleFilePendingChangeStable,
+        }}
+      />
+    )
   ) : null;
   const panelToggleControlProps = {
     terminalAvailable: activeProject !== null,
@@ -3462,11 +3521,251 @@ export default function ChatView(props: ChatViewProps) {
     addFolders: addDroppedFoldersToComposer,
   });
 
+  // Every conversation uses the same timeline, controls and presentation settings.
+  const renderConversation = (journal?: BridgetTimelinePresentation) => (
+    <WorkspaceMutationIdContext value={workspaceMutationId}>
+      <ThreadTimeline
+        pendingApprovals={pendingApprovals}
+        heldApprovalRequestIds={heldApprovalRequestIds}
+        respondingRequestIds={respondingRequestIds}
+        {...(journal === undefined ? { onRespondToApproval: onRespondToApprovalStable } : {})}
+        canOperateThread={canOperateThread}
+        threadDetailRef={routeThreadDetailRef}
+        entriesInput={timelineEntriesInput}
+        draftEntries={isServerThread ? null : draftTimelineEntries}
+        activeThreadKey={activeThreadKey}
+        syncing={threadSyncPhase !== null}
+        detailLoading={threadDetailLoading}
+        citationRequest={citationRequest}
+        citationHistory={citationHistory}
+        onCiteAssistantText={citeAssistantTextStable}
+        onReplyToResponse={replyToResponseStable}
+        {...(activeProject && !runsOutsideHostCheckout && journal === undefined
+          ? { onRunShellCommand: parentPanel?.runShellCommand ?? runShellCommandStable }
+          : {})}
+        isWorking={isWorking}
+        runlessWorkActive={runlessWorkStartedAt !== null}
+        isCompacting={isCompacting}
+        awaitingUser={
+          activePendingApproval !== null
+            ? "approval"
+            : activePendingUserInput !== null ||
+                // A secret request has no runtime request; the shell carries it.
+                activeThreadShell?.hasPendingUserInput === true
+              ? "input"
+              : null
+        }
+        awaitingRequestId={
+          activePendingApproval?.requestId ?? activePendingUserInput?.requestId ?? null
+        }
+        activeTurnStartedAt={activeWorkStartedAt}
+        providerStartingLabel={
+          activeActivityRun?.providerStartingLabelMsg
+            ? messages(activeActivityRun.providerStartingLabelMsg)
+            : null
+        }
+        worktreeSetup={worktreeSetup}
+        onCancelWorktreeSetup={onCancelWorktreeSetupStable}
+        retryableWorkspacePreparationRunIds={retryableWorkspacePreparationRunIds}
+        onRetryWorkspacePreparation={onRetryWorkspacePreparationStable}
+        {...(draftId ? { onWorktreeSetupWorkLocally: onWorktreeSetupWorkLocallyStable } : {})}
+        {...(onOpenWorktreeSetupTerminal ? { onOpenWorktreeSetupTerminal } : {})}
+        isPreparingWorktree={isPreparingWorktree}
+        footer={timelineFooter}
+        listRef={legendListRef}
+        runs={serverProjection?.runs ?? []}
+        latestRun={activeActivityRun}
+        announcedRun={announcedRun(activeActivityRun, serverProjection?.runs ?? [])}
+        detailBehindShell={isDetailBehindShell(
+          activeLatestRun,
+          activeThreadShell?.latestRun ?? null,
+        )}
+        runningRunId={activeRunningTurnId}
+        turnDiffSummaries={turnDiffSummaries}
+        activeThreadEnvironmentId={displayedThreadRef?.environmentId ?? activeThread.environmentId}
+        routeThreadKey={displayedTimelineKey}
+        displayThreadKey={displayedTimelineKey}
+        announceTurnStatus={!isProviderSubagent}
+        {...(journal === undefined
+          ? { onOpenToolDiff: parentPanel?.openToolDiff ?? onOpenToolDiffStable }
+          : {})}
+        // Side chat runs keep no checkpoints to diff, and a fork would promote the side chat.
+        {...(embedded || journal !== undefined
+          ? {}
+          : {
+              onOpenTurnDiff: onOpenTurnDiffStable,
+              onForkFromRun: onForkFromRunStable,
+            })}
+        onOpenThread={onOpenRelatedThreadStable}
+        parentThreadLink={parentThreadLink}
+        workflowOpening={workflowOpening}
+        supportsConversationRollback={supportsConversationRollback}
+        threadStartCheckpointAvailable={threadStartCheckpointAvailable}
+        availableRevertTurnCounts={availableRevertTurnCounts}
+        onRevertToTurnCount={onRevertTimelineTurnStable}
+        {...(journal === undefined ? { onUseArtifactTemplate: insertArtifactTemplateStable } : {})}
+        {...(journal === undefined ? { onSendAppMessage: sendAppMessageStable } : {})}
+        isRevertingCheckpoint={isRevertingCheckpoint}
+        onImageExpand={onExpandTimelineImageStable}
+        {...(journal === undefined ? { onFileOpen: openFileAttachmentStable } : {})}
+        {...(journal === undefined ? { onFileDownload: downloadFileAttachmentStable } : {})}
+        markdownCwd={gitCwd ?? undefined}
+        resolvedTheme={resolvedTheme}
+        timestampFormat={timestampFormat}
+        workspaceRoot={activeWorkspaceRoot}
+        skills={timelineSkills}
+        anchorMessageId={timelineAnchorMessageId}
+        onAnchorReady={onTimelineAnchorReadyStable}
+        onAnchorSizeChanged={onTimelineAnchorSizeChangedStable}
+        contentInsetEndAdjustment={composerTimelineInset}
+        liveFollowEnabled={timelineLiveFollowEnabled}
+        onIsAtEndChange={onIsAtEndChangeStable}
+        onViewportAttach={attachTimelineViewport}
+        onFooterGrow={onTimelineFooterGrowStable}
+        hideEmptyPlaceholder={isDraftHeroState || threadDetailLoading}
+        emptyPlaceholderInset={composerReservedHeight}
+        topFadeEnabled={!hasTimelineTopBanner}
+        {...(threadHistoryControls === undefined ? {} : { historyControls: threadHistoryControls })}
+        {...(journal === undefined
+          ? {}
+          : {
+              ...journal,
+              threadDetailRef: null,
+              syncing: false,
+              detailLoading: false,
+              canOperateThread: false,
+              pendingApprovals: [],
+              turnDiffSummaries: [],
+              supportsConversationRollback: false,
+              markdownCwd: undefined,
+              workspaceRoot: undefined,
+            })}
+      />
+    </WorkspaceMutationIdContext>
+  );
+
+  const nativeComposerOverrides: Partial<ChatComposerProps> = isBridgetSubagent
+    ? {
+        canOperateThread: hasOperateThreadScope,
+        providerStatuses: bridgetComposer.providers,
+        providerCatalogKnown: bridgetComposer.state !== null,
+        activeProjectDefaultModelSelection: null,
+        activeThreadModelSelection: bridgetComposer.selection,
+        reportedModelSelection: bridgetComposer.selection,
+        lockedProvider: bridgetComposer.provider?.driver ?? lockedProvider,
+        supportsMultipleModels: false,
+        multipleModelSelections: null,
+        supportsAttachmentUploads: false,
+        supportsQuestionAttachments: false,
+        attachmentUploadsCapabilityKnown: true,
+        phase:
+          bridgetComposer.state?.state === "working" ||
+          bridgetComposer.state?.state === "waiting_for_children"
+            ? "running"
+            : bridgetComposer.state?.capabilities.send
+              ? "ready"
+              : "disconnected",
+        canInterrupt: bridgetComposer.state?.capabilities.interrupt === true,
+        canSteer: bridgetComposer.state?.capabilities.steer === true,
+        canResume: false,
+        isSendBusy: bridgetComposer.busy || bridgetComposer.pending !== undefined,
+        isPreparingWorktree: false,
+        compactThreadUnavailable: true,
+        compactDisabled: true,
+        onFreshSession: undefined,
+        onUsageLimitsCommand: undefined,
+        sideChatAvailable: false,
+        permissionsShownInStrip: true,
+        runtimeControlsAvailable: false,
+        modelSelectionAvailable: bridgetComposer.state?.capabilities.select_runtime === true,
+        /* oxlint-disable t3code/no-untranslated-copy -- Local French Bridget UI copy */
+        sendDisabledReason: !hasOperateThreadScope
+          ? "Cette connexion ne permet pas de piloter l’agent."
+          : activeEnvironmentUnavailable
+            ? activeEnvironmentUnavailableLabel
+            : bridgetComposer.pending
+              ? "La commande précédente reste à vérifier avec sa même clé."
+              : !bridgetComposer.state
+                ? "Chargement des commandes de cet agent Bridget…"
+                : !bridgetComposer.state.capabilities.send
+                  ? bridgetComposer.state.message ||
+                    "Cet agent ne peut pas recevoir de message dans son état actuel."
+                  : null,
+        onSend: (event, dispatchMode) => {
+          event?.preventDefault();
+          if (!hasOperateThreadScope || !bridgetComposer.state?.capabilities.send) return;
+          const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+          if (
+            composerImagesRef.current.length ||
+            composerFilesRef.current.length ||
+            composerTerminalContextsRef.current.length ||
+            draft?.threadContexts.length ||
+            draft?.environmentContexts.length ||
+            draft?.reviewComments.length ||
+            draft?.previewAnnotations.length
+          ) {
+            setThreadError(
+              activeThread.id,
+              "Cette tâche reçoit du texte. Ses capacités actuelles ne permettent pas de remettre ces pièces jointes ou contextes ; le brouillon est conservé.",
+            );
+            return;
+          }
+          if (dispatchMode === "restart") {
+            setThreadError(
+              activeThread.id,
+              "Le redémarrage de tour n’est pas exposé par cette tâche. Choisissez l’envoi en file ou le guidage disponible ; aucun message n’a été remis.",
+            );
+            return;
+          }
+          const body = promptRef.current;
+          if (!body.trim()) return;
+          if (new TextEncoder().encode(body).length > 65536) {
+            setThreadError(
+              activeThread.id,
+              "Le texte dépasse la limite native de 64 Kio. Le brouillon est conservé.",
+            );
+            return;
+          }
+          bridgetComposer.send(
+            body,
+            dispatchMode === "steer" ||
+              (dispatchMode === "auto" && bridgetComposer.state.capabilities.steer),
+          );
+        },
+        /* oxlint-enable t3code/no-untranslated-copy */
+        onInterrupt: bridgetComposer.interrupt,
+        onModelOptionsChange: bridgetComposer.selectOptions,
+        onProviderModelSelect: (instanceId, model) => {
+          if (instanceId === bridgetComposer.provider?.instanceId)
+            bridgetComposer.selectModel(model);
+        },
+        getModelDisabledReason: (instanceId, model) =>
+          !bridgetComposer.state?.capabilities.select_runtime
+            ? "Le réglage de modèle n’est pas disponible pour cet agent."
+            : instanceId !== bridgetComposer.provider?.instanceId ||
+                !bridgetComposer.state.models.some((entry) => entry.id === model)
+              ? "Ce modèle n’est pas proposé par cet agent."
+              : null,
+        handleRuntimeModeChange: () => {},
+      }
+    : {};
+
   const content = (
     <div
       ref={setWorkspaceLayoutElement}
       className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background"
     >
+      {serverThread !== null ? (
+        <BridgetLineageSubscription
+          key={`${environmentId}:${serverThread.source.bridgetTaskRef?.rootThreadId ?? serverThread.id}`}
+          context={{
+            environmentId,
+            projectId: serverThread.projectId,
+            threadId: serverThread.source.bridgetTaskRef?.rootThreadId ?? serverThread.id,
+          }}
+          known={serverThread.source.bridgetLineage !== undefined}
+        />
+      ) : null}
       {embedded ? null : (
         <DeviceSetupDialogHost
           threadKey={activeThreadKey}
@@ -3571,112 +3870,19 @@ export default function ChatView(props: ChatViewProps) {
               {...conversationArea}
               className="relative flex min-h-0 flex-1 flex-col bg-background"
             >
-              <WorkspaceMutationIdContext value={workspaceMutationId}>
-                <ThreadTimeline
-                  pendingApprovals={pendingApprovals}
-                  heldApprovalRequestIds={heldApprovalRequestIds}
-                  respondingRequestIds={respondingRequestIds}
-                  onRespondToApproval={onRespondToApprovalStable}
-                  canOperateThread={canOperateThread}
-                  threadDetailRef={routeThreadDetailRef}
-                  entriesInput={timelineEntriesInput}
-                  draftEntries={isServerThread ? null : draftTimelineEntries}
-                  activeThreadKey={activeThreadKey}
-                  syncing={threadSyncPhase !== null}
-                  detailLoading={threadDetailLoading}
-                  citationRequest={citationRequest}
-                  citationHistory={citationHistory}
-                  onCiteAssistantText={citeAssistantTextStable}
-                  onReplyToResponse={replyToResponseStable}
-                  {...(activeProject && !runsOutsideHostCheckout
-                    ? { onRunShellCommand: parentPanel?.runShellCommand ?? runShellCommandStable }
-                    : {})}
-                  isWorking={isWorking}
-                  runlessWorkActive={runlessWorkStartedAt !== null}
-                  isCompacting={isCompacting}
-                  awaitingUser={
-                    activePendingApproval !== null
-                      ? "approval"
-                      : activePendingUserInput !== null ||
-                          // A secret request has no runtime request; the shell carries it.
-                          activeThreadShell?.hasPendingUserInput === true
-                        ? "input"
-                        : null
+              {isBridgetSubagent && serverProjection !== null ? (
+                <BridgetTaskJournal
+                  key={`${environmentId}:${serverProjection.thread.id}`}
+                  environmentId={environmentId}
+                  thread={serverProjection.thread}
+                  onProjection={publishBridgetTimeline}
+                  renderTimeline={(projection, sourceThread, result) =>
+                    renderConversation(projectBridgetTimeline(projection, sourceThread, result))
                   }
-                  awaitingRequestId={
-                    activePendingApproval?.requestId ?? activePendingUserInput?.requestId ?? null
-                  }
-                  activeTurnStartedAt={activeWorkStartedAt}
-                  providerStartingLabel={
-                    activeActivityRun?.providerStartingLabelMsg
-                      ? messages(activeActivityRun.providerStartingLabelMsg)
-                      : null
-                  }
-                  worktreeSetup={worktreeSetup}
-                  onCancelWorktreeSetup={onCancelWorktreeSetupStable}
-                  retryableWorkspacePreparationRunIds={retryableWorkspacePreparationRunIds}
-                  onRetryWorkspacePreparation={onRetryWorkspacePreparationStable}
-                  {...(draftId
-                    ? { onWorktreeSetupWorkLocally: onWorktreeSetupWorkLocallyStable }
-                    : {})}
-                  {...(onOpenWorktreeSetupTerminal ? { onOpenWorktreeSetupTerminal } : {})}
-                  isPreparingWorktree={isPreparingWorktree}
-                  footer={timelineFooter}
-                  listRef={legendListRef}
-                  runs={serverProjection?.runs ?? []}
-                  latestRun={activeActivityRun}
-                  announcedRun={announcedRun(activeActivityRun, serverProjection?.runs ?? [])}
-                  detailBehindShell={isDetailBehindShell(
-                    activeLatestRun,
-                    activeThreadShell?.latestRun ?? null,
-                  )}
-                  runningRunId={activeRunningTurnId}
-                  turnDiffSummaries={turnDiffSummaries}
-                  activeThreadEnvironmentId={
-                    displayedThreadRef?.environmentId ?? activeThread.environmentId
-                  }
-                  routeThreadKey={displayedTimelineKey}
-                  displayThreadKey={displayedTimelineKey}
-                  announceTurnStatus={!isProviderSubagent}
-                  onOpenToolDiff={parentPanel?.openToolDiff ?? onOpenToolDiffStable}
-                  // Side chat runs keep no checkpoints to diff, and a fork would promote the side chat.
-                  {...(embedded
-                    ? {}
-                    : { onOpenTurnDiff: onOpenTurnDiffStable, onForkFromRun: onForkFromRunStable })}
-                  onOpenThread={onOpenRelatedThreadStable}
-                  parentThreadLink={parentThreadLink}
-                  workflowOpening={workflowOpening}
-                  supportsConversationRollback={supportsConversationRollback}
-                  threadStartCheckpointAvailable={threadStartCheckpointAvailable}
-                  availableRevertTurnCounts={availableRevertTurnCounts}
-                  onRevertToTurnCount={onRevertTimelineTurnStable}
-                  onUseArtifactTemplate={insertArtifactTemplateStable}
-                  onSendAppMessage={sendAppMessageStable}
-                  isRevertingCheckpoint={isRevertingCheckpoint}
-                  onImageExpand={onExpandTimelineImageStable}
-                  onFileOpen={openFileAttachmentStable}
-                  onFileDownload={downloadFileAttachmentStable}
-                  markdownCwd={gitCwd ?? undefined}
-                  resolvedTheme={resolvedTheme}
-                  timestampFormat={timestampFormat}
-                  workspaceRoot={activeWorkspaceRoot}
-                  skills={timelineSkills}
-                  anchorMessageId={timelineAnchorMessageId}
-                  onAnchorReady={onTimelineAnchorReadyStable}
-                  onAnchorSizeChanged={onTimelineAnchorSizeChangedStable}
-                  contentInsetEndAdjustment={composerTimelineInset}
-                  liveFollowEnabled={timelineLiveFollowEnabled}
-                  onIsAtEndChange={onIsAtEndChangeStable}
-                  onViewportAttach={attachTimelineViewport}
-                  onFooterGrow={onTimelineFooterGrowStable}
-                  hideEmptyPlaceholder={isDraftHeroState || threadDetailLoading}
-                  emptyPlaceholderInset={composerReservedHeight}
-                  topFadeEnabled={!hasTimelineTopBanner}
-                  {...(threadHistoryControls === undefined
-                    ? {}
-                    : { historyControls: threadHistoryControls })}
                 />
-              </WorkspaceMutationIdContext>
+              ) : (
+                renderConversation()
+              )}
 
               {showScrollToBottom && !isThreadFindActive && (
                 <ScrollToEndButton
@@ -3745,7 +3951,42 @@ export default function ChatView(props: ChatViewProps) {
                           aria-busy={queuedRunEdit.isSaving}
                         >
                           <div className="relative z-10">
-                            {showProviderSubagentBar ? (
+                            {/* oxlint-disable t3code/no-untranslated-copy -- Local French Bridget UI copy */}
+                            {isBridgetSubagent ? (
+                              <div
+                                className="flex flex-wrap items-center gap-2 px-3 py-2 text-xs text-muted-foreground"
+                                role="status"
+                              >
+                                <span>
+                                  Agent Bridget ·{" "}
+                                  {bridgetComposer.error ??
+                                    (bridgetComposer.pending
+                                      ? "commande à vérifier"
+                                      : (bridgetComposer.state?.message ??
+                                        "chargement des commandes…"))}
+                                </span>
+                                {bridgetComposer.pending ? (
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    disabled={bridgetComposer.busy}
+                                    onClick={bridgetComposer.retry}
+                                  >
+                                    Vérifier la commande
+                                  </Button>
+                                ) : bridgetComposer.error ? (
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    disabled={bridgetComposer.busy}
+                                    onClick={bridgetComposer.refresh}
+                                  >
+                                    Recharger les commandes
+                                  </Button>
+                                ) : null}
+                              </div>
+                            ) : /* oxlint-enable t3code/no-untranslated-copy */
+                            showProviderSubagentBar ? (
                               <ProviderSubagentBar
                                 provider={selectedProviderEntry ?? null}
                                 showInstanceBadge={
@@ -3919,6 +4160,7 @@ export default function ChatView(props: ChatViewProps) {
                                 setThreadError={setThreadError}
                                 onExpandImage={onExpandTimelineImageStable}
                                 onFileOpen={openFileAttachmentStable}
+                                {...nativeComposerOverrides}
                                 editingQueuedAttachments={queuedRunEdit.editingAttachments}
                                 onRemoveEditingQueuedAttachment={
                                   queuedRunEdit.removeEditingAttachment
@@ -4187,12 +4429,14 @@ export default function ChatView(props: ChatViewProps) {
           onAddPullRequests={addPullRequestsSurfaceStable}
           onAddDevice={addDeviceSurfaceStable}
           onAddSideChat={sideChatsOffered ? openSideChatStable : undefined}
+          onAddBridget={addBridgetSurface}
           browserAvailable={canOperatePreview && browserAvailable}
           terminalAvailable={activeProject !== null && canOperateTerminal}
           diffAvailable={isServerThread && diffAvailable}
           filesAvailable={activeProject !== null}
           pullRequestAvailable={pullRequestSurfaceAvailable}
           pullRequestsAvailable={linkedItemsSurfaceAvailable}
+          bridgetAvailable={bridgetAvailable}
           deviceAvailable={activeThreadRef !== null}
           sideChatAvailable={sideChat.available}
           sideChatDisabledReason={sideChatDisabledReason}

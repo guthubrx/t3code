@@ -4059,6 +4059,606 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect("pages tool-heavy user turns through bounded SQL and wire windows", () =>
+    Effect.gen(function* () {
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const nowIso = DateTime.formatIso(now);
+      const threadId = ThreadId.make("thread:user-turn-pages");
+      yield* projectionStore.apply({
+        id: EventId.make("event:user-turn-pages:thread"),
+        type: "thread.created",
+        threadId,
+        occurredAt: now,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: threadId,
+          projectId: ProjectId.make("project:user-turn-pages"),
+          title: "Bounded SQL history",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+
+      const allIds: string[] = [];
+      let lastToolPayload = "";
+      for (let turn = 1; turn <= 45; turn += 1) {
+        const rows = Array.from({ length: 102 }, (_, offset) => {
+          const ordinal = (turn - 1) * 102 + offset + 1;
+          const id = `item:user-turn-pages:${ordinal}`;
+          allIds.push(id);
+          const base = {
+            id,
+            threadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal,
+            status: "completed",
+            title: null,
+            startedAt: nowIso,
+            completedAt: nowIso,
+            updatedAt: nowIso,
+          };
+          const item =
+            offset < 2
+              ? {
+                  ...base,
+                  type: "user_message",
+                  createdBy: "user",
+                  creationSource: "web",
+                  messageId: `message:${id}`,
+                  inputIntent: offset === 0 ? "turn_start" : "steer",
+                  text: `Turn ${turn}`,
+                  attachments: [],
+                }
+              : {
+                  ...base,
+                  type: "command_execution",
+                  input: "command",
+                  output: "x".repeat(2048),
+                  exitCode: 0,
+                };
+          const payloadJson = encodeUnknownJsonString(item);
+          if (offset >= 2) lastToolPayload = payloadJson;
+          return {
+            turn_item_id: id,
+            thread_id: threadId,
+            run_id: null,
+            node_id: null,
+            provider_thread_id: null,
+            provider_turn_id: null,
+            parent_item_id: null,
+            ordinal,
+            type: item.type,
+            status: "completed",
+            updated_at: nowIso,
+            payload_json: payloadJson,
+          };
+        });
+        yield* sql`INSERT INTO orchestration_v2_projection_turn_items ${sql.insert([rows[0]!, ...rows.slice(1)])}`;
+      }
+      const { statements, tracer } = traceSqlStatements();
+      const initial = yield* Effect.acquireUseRelease(
+        Effect.sync(() => vi.spyOn(JSON, "parse")),
+        (parse) =>
+          projectionStore
+            .getThreadSnapshotWindow(threadId, { rowLimit: 77, userTurnLimit: 10 })
+            .pipe(
+              Effect.withTracer(tracer),
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  assert.lengthOf(
+                    parse.mock.calls.filter(([input]) => input === lastToolPayload),
+                    1,
+                  );
+                }),
+              ),
+            ),
+        (parse) => Effect.sync(() => parse.mockRestore()),
+      );
+      const windowStatement = statements.find((statement) => statement.includes("turn_anchors"));
+      assert.isDefined(windowStatement);
+      const windowPlan = yield* sql.unsafe<{ readonly parent: number; readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${windowStatement}`,
+      );
+      assert.match(
+        windowPlan.map((row) => row.detail).join("\n"),
+        /SEARCH item USING INDEX orchestration_v2_projection_turn_items_command_idx \(thread_id=\? AND type=\? AND ordinal<\?\)/,
+      );
+      const payloadStatement = statements.find((statement) =>
+        statement.includes("blocked_runs AS MATERIALIZED"),
+      );
+      assert.isDefined(payloadStatement);
+      const payloadPlan = yield* sql.unsafe<{ readonly parent: number; readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${payloadStatement}`,
+      );
+      const topLevel = payloadPlan.filter((row) => row.parent === 0).map((row) => row.detail);
+      assert.include(topLevel, "SEARCH item USING INTEGER PRIMARY KEY (rowid=?)");
+      assert.notInclude(topLevel, "USE TEMP B-TREE FOR ORDER BY");
+      const nodeStatement = statements.find((statement) =>
+        statement.includes("WITH RECURSIVE retained"),
+      );
+      assert.isDefined(nodeStatement);
+      const nodePlan = yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${nodeStatement}`,
+      );
+      assert.include(
+        nodePlan.map((row) => row.detail),
+        "SEARCH orchestration_v2_projection_nodes USING INDEX orchestration_v2_projection_nodes_live_idx (thread_id=?)",
+      );
+      assert.lengthOf(initial.projection.turnItems, THREAD_HISTORY_TURN_SNAPSHOT_ROW_LIMIT);
+      const bounded = buildBoundedThreadProjection({
+        projection: initial.projection,
+        snapshotSequence: 0,
+      });
+      assert.isAbove(bounded.projection.visibleTurnItems.length, 0);
+      assert.isAtMost(
+        bounded.projection.visibleTurnItems.length,
+        THREAD_HISTORY_PAGE_POLICY.maxTurnItems,
+      );
+      assert.deepEqual(
+        bounded.projection.visibleTurnItems.map((row) => String(row.sourceItemId)),
+        allIds.slice(-bounded.projection.visibleTurnItems.length),
+      );
+      const loaded = bounded.projection.visibleTurnItems.map((row) => String(row.sourceItemId));
+      let cursor = bounded.historyCursor;
+      for (let pages = 0; cursor !== null; pages += 1) {
+        assert.isBelow(pages, 60);
+        const anchor = decodeThreadHistoryCursor(cursor!);
+        const snapshot = yield* projectionStore.getThreadSnapshotWindow(threadId, {
+          rowLimit: 77,
+          userTurnLimit: 20,
+          anchorItemId: TurnItemId.make(anchor.si),
+          anchorThreadId: ThreadId.make(anchor.st),
+        });
+        const page = selectHistoryPageFromCursor({
+          items: snapshot.projection.visibleTurnItems,
+          cursor: cursor!,
+          snapshotSequence: 0,
+        });
+        assert.isAtMost(page.items.length, THREAD_HISTORY_PAGE_POLICY.maxTurnItems);
+        loaded.unshift(...page.items.map((row) => String(row.sourceItemId)));
+        cursor = page.nextCursor;
+      }
+      assert.isNull(cursor);
+      assert.deepEqual(loaded, allIds);
+    }),
+  );
+
+  it.effect("caps a SQL window by runs that a notification started", () =>
+    Effect.gen(function* () {
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const nowIso = DateTime.formatIso(now);
+      const threadId = ThreadId.make("thread:notification-turn-pages");
+      yield* projectionStore.apply({
+        id: EventId.make("event:notification-turn-pages:thread"),
+        type: "thread.created",
+        threadId,
+        occurredAt: now,
+        payload: {
+          createdBy: "user",
+          creationSource: "web",
+          id: threadId,
+          projectId: ProjectId.make("project:notification-turn-pages"),
+          title: "Woken by notifications",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      });
+
+      const startedRuns = 412;
+      const allIds: string[] = [];
+      const startIds: string[] = [];
+      let ordinal = 0;
+      const itemRow = (runId: string, item: Record<string, unknown>) => {
+        ordinal += 1;
+        const id = `turn-item:notification-turn-pages:${ordinal}`;
+        allIds.push(id);
+        return {
+          turn_item_id: id,
+          thread_id: threadId,
+          run_id: runId,
+          node_id: null,
+          provider_thread_id: null,
+          provider_turn_id: null,
+          parent_item_id: null,
+          ordinal,
+          type: String(item.type),
+          status: "completed",
+          updated_at: nowIso,
+          payload_json: encodeUnknownJsonString({
+            id,
+            threadId,
+            runId,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal,
+            status: "completed",
+            title: null,
+            startedAt: nowIso,
+            completedAt: nowIso,
+            updatedAt: nowIso,
+            ...item,
+          }),
+        };
+      };
+      const command = { type: "command_execution", input: "command", output: "x", exitCode: 0 };
+      const notification = (summary: string) => ({
+        type: "notification",
+        source: { kind: "monitor" },
+        outcome: "completed",
+        summary,
+      });
+      for (let run = 1; run <= startedRuns + 1; run += 1) {
+        const runId = `run:notification-turn-pages:${run}`;
+        const status = run > startedRuns ? "queued" : "completed";
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runs (
+            run_id, thread_id, ordinal, provider, provider_thread_id, status,
+            requested_at, completed_at, payload_json
+          ) VALUES (
+            ${runId}, ${threadId}, ${run}, 'codex', NULL, ${status}, ${nowIso}, ${nowIso},
+            ${encodeUnknownJsonString({
+              id: runId,
+              threadId,
+              ordinal: run,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: `message:notification-turn-pages:${run}`,
+              rootNodeId: `node:notification-turn-pages:${run}`,
+              activeAttemptId: null,
+              status,
+              requestedAt: nowIso,
+              startedAt: nowIso,
+              completedAt: nowIso,
+              checkpointId: null,
+              contextHandoffId: null,
+            })}
+          )
+        `;
+        if (run > startedRuns) continue;
+        const start =
+          run <= 12 || run % 50 === 0
+            ? {
+                type: "user_message",
+                createdBy: "user",
+                creationSource: "web",
+                messageId: `message:notification-turn-pages:${run}`,
+                inputIntent: "turn_start",
+                text: `Turn ${run}`,
+                attachments: [],
+              }
+            : notification(`Wake ${run}`);
+        const rows = [
+          itemRow(runId, command),
+          itemRow(runId, start),
+          itemRow(runId, command),
+          itemRow(runId, notification(`Steer ${run}`)),
+        ];
+        startIds.push(rows[1]!.turn_item_id);
+        yield* sql`INSERT INTO orchestration_v2_projection_turn_items ${sql.insert([rows[0]!, ...rows.slice(1)])}`;
+      }
+
+      const { statements, tracer } = traceSqlStatements();
+      const initial = yield* projectionStore
+        .getThreadSnapshotWindow(threadId, { rowLimit: 77, userTurnLimit: 10 })
+        .pipe(Effect.withTracer(tracer));
+      assert.deepEqual(
+        initial.projection.turnItems.map((item) => String(item.id)),
+        allIds.slice(-THREAD_HISTORY_TURN_SNAPSHOT_ROW_LIMIT),
+      );
+      const windowStatement = statements.find((statement) => statement.includes("run_starts"));
+      assert.isDefined(windowStatement);
+      const windowPlan = yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${windowStatement}`,
+      );
+      const windowPlanDetails = windowPlan.map((row) => row.detail);
+      assert.include(
+        windowPlanDetails,
+        "SEARCH recent_run USING INDEX orchestration_v2_projection_runs_thread_ordinal_idx (thread_id=? AND ordinal<?)",
+      );
+      assert.include(
+        windowPlanDetails,
+        "SEARCH first_input USING INDEX orchestration_v2_projection_turn_items_run_ordinal_idx (run_id=?)",
+      );
+      const bounded = buildBoundedThreadProjection({
+        projection: initial.projection,
+        snapshotSequence: 0,
+      });
+      const boundedIds = bounded.projection.visibleTurnItems.map((row) => String(row.sourceItemId));
+      assert.deepEqual(boundedIds, allIds.slice(-boundedIds.length));
+      const loaded = bounded.projection.visibleTurnItems.map((row) => String(row.sourceItemId));
+      let cursor = bounded.historyCursor;
+      for (let pages = 0; cursor !== null; pages += 1) {
+        assert.isBelow(pages, 60);
+        const anchor = decodeThreadHistoryCursor(cursor);
+        const snapshot = yield* projectionStore.getThreadSnapshotWindow(threadId, {
+          rowLimit: 77,
+          userTurnLimit: 20,
+          anchorItemId: TurnItemId.make(anchor.si),
+          anchorThreadId: ThreadId.make(anchor.st),
+        });
+        assert.isAtMost(
+          snapshot.projection.turnItems.length,
+          THREAD_HISTORY_TURN_SNAPSHOT_ROW_LIMIT,
+        );
+        const page = selectHistoryPageFromCursor({
+          items: snapshot.projection.visibleTurnItems,
+          cursor,
+          snapshotSequence: 0,
+        });
+        loaded.unshift(...page.items.map((row) => String(row.sourceItemId)));
+        cursor = page.nextCursor;
+      }
+      assert.deepEqual(loaded, allIds);
+    }),
+  );
+
+  it.effect(
+    "bounds completed nodes within one long run while preserving ancestry and live work",
+    () =>
+      Effect.gen(function* () {
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:bounded-node-history");
+        yield* projectionStore.apply({
+          id: EventId.make("event:bounded-node-history:thread"),
+          type: "thread.created",
+          threadId,
+          occurredAt: now,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId: ProjectId.make("project:bounded-node-history"),
+            title: "Bounded SQL history",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        const runId = RunId.make("run:bounded-node-history");
+        const rootNodeId = NodeId.make("node:bounded-node-history:root");
+        yield* projectionStore.apply({
+          id: EventId.make("event:bounded-node-history:run"),
+          type: "run.created",
+          threadId,
+          runId,
+          occurredAt: now,
+          payload: {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("message:bounded-node-history"),
+            rootNodeId,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        const parentNodeId = NodeId.make("node:bounded-node-history:parent");
+        const liveNodeId = NodeId.make("node:bounded-node-history:live");
+        for (let index = -3; index < 1000; index++) {
+          const id =
+            index === -3
+              ? rootNodeId
+              : index === -2
+                ? parentNodeId
+                : index === -1
+                  ? liveNodeId
+                  : NodeId.make(`node:bounded-node-history:${index}`);
+          yield* projectionStore.apply({
+            id: EventId.make(`event:bounded-node-history:node:${index}`),
+            type: "node.updated",
+            threadId,
+            runId,
+            nodeId: id,
+            driver,
+            occurredAt: now,
+            payload: {
+              id,
+              threadId,
+              runId,
+              rootNodeId,
+              parentNodeId: index === -3 ? null : index === -2 ? rootNodeId : parentNodeId,
+              kind: index === -3 ? "root_turn" : "assistant_message",
+              status: index === -1 ? "running" : "completed",
+              countsForRun: index === -3,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: null,
+              checkpointScopeId: null,
+              startedAt:
+                index === 998
+                  ? null
+                  : index === 999
+                    ? DateTime.makeUnsafe("2020-01-01T00:00:00.000Z")
+                    : now,
+              completedAt: index === -1 ? null : now,
+            },
+          });
+          if (index < 0) continue;
+          yield* projectionStore.apply({
+            id: EventId.make(`event:bounded-node-history:item:${index}`),
+            type: "turn-item.updated",
+            threadId,
+            runId,
+            nodeId: id,
+            driver,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(`item:bounded-node-history:${index}`),
+              threadId,
+              runId,
+              nodeId: id,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: index,
+              status: "completed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "command_execution",
+              input: `echo ${index}`,
+              output: "ok",
+              exitCode: 0,
+            },
+          });
+        }
+        const requestNodeId = NodeId.make("node:bounded-node-history:0");
+        yield* projectionStore.apply({
+          id: EventId.make("event:bounded-node-history:request"),
+          type: "runtime-request.updated",
+          threadId,
+          runId,
+          nodeId: requestNodeId,
+          driver,
+          occurredAt: now,
+          payload: {
+            id: RuntimeRequestId.make("request:bounded-node-history"),
+            nodeId: requestNodeId,
+            providerTurnId: ProviderTurnId.make("provider-turn:bounded-node-history"),
+            nativeRequestRef: null,
+            kind: "command",
+            status: "pending",
+            responseCapability: {
+              type: "live",
+              providerSessionId: ProviderSessionId.make("session:bounded-node-history"),
+            },
+            createdAt: now,
+            resolvedAt: null,
+          },
+        });
+        const { statements, tracer } = traceSqlStatements();
+        const snapshot = yield* projectionStore
+          .getThreadSnapshotWindow(threadId, { rowLimit: 75 })
+          .pipe(Effect.withTracer(tracer));
+        const nodeStatement = statements.find((statement) =>
+          statement.includes("SELECT node.payload_json, retained.key AS position"),
+        );
+        assert.isDefined(nodeStatement);
+        const nodePlan = yield* (yield* SqlClient.SqlClient).unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${nodeStatement}`,
+        );
+        const nodeLookups = nodePlan
+          .map((row) => row.detail)
+          .filter((detail) => detail.startsWith("SEARCH "));
+        assert.deepEqual(nodeLookups, [
+          "SEARCH node USING INDEX sqlite_autoindex_orchestration_v2_projection_nodes_1 (node_id=?)",
+        ]);
+        assert.notInclude(
+          nodePlan.map((row) => row.detail),
+          "USE TEMP B-TREE FOR ORDER BY",
+        );
+        assert.lengthOf(snapshot.projection.visibleTurnItems, 75);
+        assert.lengthOf(snapshot.projection.nodes, 79);
+        const retained = new Set(snapshot.projection.nodes.map((node) => node.id));
+        assert.isTrue(retained.has(rootNodeId));
+        assert.isTrue(retained.has(parentNodeId));
+        assert.isTrue(retained.has(liveNodeId));
+        assert.isTrue(retained.has(requestNodeId));
+        assert.lengthOf(snapshot.projection.runtimeRequests, 1);
+        assert.isFalse(retained.has(NodeId.make("node:bounded-node-history:1")));
+        for (const row of snapshot.projection.visibleTurnItems)
+          assert.isTrue(retained.has(row.item.nodeId!));
+        const older = yield* projectionStore.getThreadSnapshotWindow(threadId, {
+          rowLimit: 75,
+          anchorItemId: TurnItemId.make("item:bounded-node-history:925"),
+        });
+        assert.lengthOf(older.projection.nodes, 79);
+        assert.isTrue(
+          older.projection.nodes.some(
+            (node) => node.id === NodeId.make("node:bounded-node-history:851"),
+          ),
+        );
+        const full = yield* projectionStore.getThreadSnapshot(threadId);
+        assert.lengthOf(full.projection.nodes, 1003);
+        assert.deepEqual(
+          snapshot.projection.nodes,
+          full.projection.nodes.filter((node) => retained.has(node.id)),
+        );
+        const sql = yield* SqlClient.SqlClient;
+        const duplicateItemId = TurnItemId.make("item:bounded-node-history:duplicate");
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_turn_items
+          SELECT ${duplicateItemId}, thread_id, run_id, node_id, provider_thread_id,
+            provider_turn_id, parent_item_id, ordinal + 1, type, status, updated_at,
+            json_set(payload_json, '$.id', ${duplicateItemId}, '$.ordinal', ordinal + 1)
+          FROM orchestration_v2_projection_turn_items
+          WHERE turn_item_id = ${TurnItemId.make("item:bounded-node-history:999")}
+        `;
+        const sharedNodeSnapshot = yield* projectionStore.getThreadSnapshotWindow(threadId, {
+          rowLimit: 76,
+        });
+        assert.lengthOf(sharedNodeSnapshot.projection.visibleTurnItems, 76);
+        assert.deepEqual(sharedNodeSnapshot.projection.nodes, snapshot.projection.nodes);
+      }),
+  );
+
   it.effect("reads a fixed SQL turn-item window for long histories and repeated clients", () =>
     Effect.gen(function* () {
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -12110,3 +12710,72 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 });
+
+it.effect("orders only the selected messages without hydrating historical message bodies", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = yield* addRolledBackRecoveryCandidate("selected-message-order");
+    const now = DateTime.formatIso(yield* DateTime.now);
+    const ids = ["order:z-first", "order:a-second", "order:b-without-item"];
+    for (const id of ids) {
+      const payload = JSON.stringify({
+        createdBy: "user",
+        creationSource: "web",
+        id,
+        threadId,
+        runId: null,
+        nodeId: null,
+        role: "user",
+        text: id,
+        attachments: [],
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      });
+      yield* sql`INSERT INTO orchestration_v2_projection_messages
+        (message_id,thread_id,run_id,node_id,role,streaming,created_at,updated_at,payload_json)
+        VALUES (${id},${threadId},NULL,NULL,'user',0,${now},${now},${payload})`;
+    }
+    for (const [id, messageId, ordinal, scope] of [
+      ["first", ids[0]!, 10, threadId],
+      ["first-duplicate", ids[0]!, 1, threadId],
+      ["second", ids[1]!, 4, threadId],
+      ["foreign", ids[1]!, 0, "thread:foreign"],
+    ] as const) {
+      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id,thread_id,run_id,node_id,provider_thread_id,provider_turn_id,
+          type,status,ordinal,updated_at,payload_json)
+        VALUES (${id},${scope},NULL,NULL,NULL,NULL,'user_message','completed',${ordinal},${now},
+          ${JSON.stringify({ messageId })})`;
+    }
+    const queries: Array<string> = [];
+    const record: Statement.Transformer = (statement) => {
+      queries.push(statement.compile()[0]);
+      return Effect.succeed(statement);
+    };
+    const records = yield* store
+      .getThreadRecords(threadId, ["messages"], { messageRoles: ["user"] })
+      .pipe(Effect.provideService(Statement.CurrentTransformer, record));
+    assert.deepEqual(
+      records.messages.map((message) => message.id),
+      ids,
+    );
+    const messageQuery = queries.find((query) =>
+      query.includes("FROM orchestration_v2_projection_messages"),
+    );
+    assert.ok(messageQuery);
+    const messagePlan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${messageQuery}`);
+    assert.include(
+      messagePlan.map((row) => row.detail),
+      "SEARCH orchestration_v2_projection_messages USING INDEX orchestration_v2_projection_messages_latest_user_idx (thread_id=?)",
+    );
+    const lookup = queries.find((query) => query.includes("MIN(item.ordinal)"));
+    assert.ok(lookup);
+    const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${lookup}`);
+    assert.match(
+      plan.map((row) => row.detail).join("\n"),
+      /SEARCH item USING INDEX orchestration_v2_projection_turn_items_message_order_idx \(thread_id=\? AND <expr>=\?\)/,
+    );
+  }).pipe(Effect.provide(layerTest)),
+);

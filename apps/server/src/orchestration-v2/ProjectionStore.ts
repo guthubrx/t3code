@@ -1,3 +1,4 @@
+import { bridgetTaskStatus, type BridgetLineageTask } from "@t3tools/contracts";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
@@ -553,6 +554,10 @@ export interface ProjectionStoreV2Shape {
   readonly searchThread: (
     input: OrchestrationV2SearchThreadInput,
   ) => Effect.Effect<OrchestrationV2SearchThreadResult, ProjectionStoreV2Error>;
+  readonly getBridgetTaskThreads: (
+    rootThreadId: ThreadId,
+    candidateIds?: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2AppThread>, ProjectionStoreV2Error>;
   /** Files thread deletion may remove; `includeShownByLiveFork` adds ones a live fork shows. */
   readonly getThreadAttachmentIds: (
     threadId: ThreadId,
@@ -1827,6 +1832,11 @@ function secretRequestAsPendingInput(
   };
 }
 
+function nativeShellStatus(task: BridgetLineageTask): OrchestrationV2ShellThreadStatus {
+  const status = bridgetTaskStatus(task.status);
+  return status === "pending" ? "preparing" : status;
+}
+
 /**
  * A secret card is answered while its agent waits in the run. A link card's
  * agent asked without waiting, so the card waits on the user after its run,
@@ -1946,6 +1956,15 @@ export function threadShellFromProjection(
       ? {}
       : { activeOrderKey: projection.thread.activeOrderKey }),
     lineage: projection.thread.lineage,
+    ...(projection.thread.bridgetTaskRef === undefined
+      ? {}
+      : { bridgetTaskRef: projection.thread.bridgetTaskRef }),
+    ...(projection.thread.bridgetTask === undefined
+      ? {}
+      : { bridgetTask: projection.thread.bridgetTask }),
+    ...(projection.thread.bridgetLineage === undefined
+      ? {}
+      : { bridgetLineage: projection.thread.bridgetLineage }),
     forkedFrom: projection.thread.forkedFrom,
     activeProviderThreadId: projection.thread.activeProviderThreadId,
     ...(projection.thread.historyOrigin === undefined
@@ -1973,7 +1992,10 @@ export function threadShellFromProjection(
     activityRunStatus: activityRun?.status ?? null,
     activityRunStartedAt:
       activityRun === null ? null : orchestrationV2RunWorkStartedAt(activityRun),
-    status: latestRun?.status ?? "idle",
+    status:
+      projection.thread.bridgetTask === undefined
+        ? (latestRun?.status ?? "idle")
+        : nativeShellStatus(projection.thread.bridgetTask),
     ...threadErrorSummary(
       latestRootProviderFailure(latestRun, projection.turnItems),
       providerSession?.lastError ?? null,
@@ -2260,6 +2282,15 @@ function shellFromState(input: {
       ? {}
       : { activeOrderKey: input.state.thread.activeOrderKey }),
     lineage: input.state.thread.lineage,
+    ...(input.state.thread.bridgetTaskRef === undefined
+      ? {}
+      : { bridgetTaskRef: input.state.thread.bridgetTaskRef }),
+    ...(input.state.thread.bridgetTask === undefined
+      ? {}
+      : { bridgetTask: input.state.thread.bridgetTask }),
+    ...(input.state.thread.bridgetLineage === undefined
+      ? {}
+      : { bridgetLineage: input.state.thread.bridgetLineage }),
     forkedFrom: input.state.thread.forkedFrom,
     activeProviderThreadId: input.state.thread.activeProviderThreadId,
     ...(input.state.thread.historyOrigin === undefined
@@ -2281,7 +2312,10 @@ function shellFromState(input: {
     blockedOnThreadWait: input.state.blockedOnThreadWait,
     activityRunStatus: input.state.activityRunStatus,
     activityRunStartedAt: input.state.activityRunStartedAt,
-    status: input.state.latestRunStatus,
+    status:
+      input.state.thread.bridgetTask === undefined
+        ? input.state.latestRunStatus
+        : nativeShellStatus(input.state.thread.bridgetTask),
     lastError: input.state.lastError,
     lastErrorClass: input.state.lastErrorClass,
     lastErrorCode: input.state.lastErrorCode,
@@ -3928,6 +3962,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly work_last_ordinal?: number | null;
           readonly work_item_count?: number | null;
         };
+        const userMessagesOnly =
+          filter?.messageRoles?.length === 1 && filter.messageRoles[0] === "user";
         const boundedTurnItemRows: ReadonlyArray<WindowPayloadRow> =
           (fields !== undefined && !fields.includes("turnItems")) ||
           // A compacted thread reads its items once its runs are known.
@@ -4498,7 +4534,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 WHERE ${recentRunIds === null ? threadColumn(filter?.messageIds) : sql.literal("thread_id")} = ${threadId}
                   ${inRecentRuns("run_id")}
                   ${filter?.messageIds === undefined ? sql`` : sql`AND message_id IN (SELECT value FROM json_each(${encodeIdList(filter.messageIds)}))`}
-                  ${filter?.messageRoles === undefined ? sql`` : sql`AND role IN (SELECT value FROM json_each(${encodeIdList(filter.messageRoles)}))`}
+                  ${userMessagesOnly ? sql`AND role = 'user'` : filter?.messageRoles === undefined ? sql`` : sql`AND role IN (SELECT value FROM json_each(${encodeIdList(filter.messageRoles)}))`}
                   ${filter?.monitorNotificationsOnly === true ? sql`AND json_extract(payload_json, '$.notification.source.kind') = 'monitor'` : sql``}
                   ${filter?.delegatedTaskMessagesOnly === true ? sql`AND ${sql.literal(DELEGATED_TASK_MESSAGE_CONDITION)}` : sql``}
                   ${filter?.messageRunIds === undefined ? sql`` : sql`AND run_id IN (SELECT value FROM json_each(${encodeIdList(filter.messageRunIds)}))`}
@@ -5992,6 +6028,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     const findThread: ProjectionStoreV2Shape["findThread"] = Effect.fn(
       "ProjectionStore.findThread",
     )(selectThread);
+
+    const getBridgetTaskThreads: ProjectionStoreV2Shape["getBridgetTaskThreads"] = Effect.fn(
+      "ProjectionStore.getBridgetTaskThreads",
+    )(
+      function* (rootThreadId: ThreadId, candidateIds: ReadonlyArray<ThreadId> = []) {
+        const rows = yield* sql<PayloadRow>`
+          SELECT payload_json FROM orchestration_v2_projection_threads
+          WHERE json_extract(payload_json, '$.bridgetTaskRef.rootThreadId') = ${rootThreadId}
+            ${candidateIds.length === 0 ? sql`` : sql`OR thread_id IN ${sql.in(candidateIds)}`}
+          ORDER BY thread_id LIMIT 4097
+        `;
+        if (rows.length > 4096)
+          return yield* new ProjectionStoreReadError({
+            threadId: rootThreadId,
+            cause: "Native projection limit exceeded.",
+          });
+        return yield* Effect.forEach(rows, (row) => decodeThreadPayload(row.payload_json));
+      },
+      (effect, rootThreadId) =>
+        effect.pipe(
+          Effect.mapError(
+            (cause) => new ProjectionStoreReadError({ threadId: rootThreadId, cause }),
+          ),
+        ),
+    );
 
     const requireThread = Effect.fn("ProjectionStore.requireThread")(function* (
       threadId: ThreadId,
@@ -8853,6 +8914,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     AND json_extract(parent.payload_json, '$.settledOverride') IS NOT 'settled'
                 )
               )
+              AND json_type(t.payload_json, '$.bridgetTaskRef') IS NULL
               AND NOT EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_runs active
                 WHERE active.thread_id = t.thread_id
@@ -9836,6 +9898,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       findGuestShareThreadId: readOnReader(findGuestShareThreadId),
       getThread: readOnReader(getThread),
       findThread: readOnReader(findThread),
+      getBridgetTaskThreads: readOnReader(getBridgetTaskThreads),
       getSettlementCandidates: readOnReader(getSettlementCandidates),
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),
       getThreadTitles: readOnReader(getThreadTitles),

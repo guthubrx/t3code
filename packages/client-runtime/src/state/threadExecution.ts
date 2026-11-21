@@ -9,6 +9,7 @@ import {
 import {
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
+  bridgetTaskStatus,
   latestProviderTurnForAttempt,
   PROVIDER_DISPLAY_NAMES,
   type ModelSelection,
@@ -207,6 +208,20 @@ export interface ProviderSubagentStatus {
 export function deriveProviderSubagentStatus(
   projection: ThreadStructure,
 ): ProviderSubagentStatus | null {
+  if (projection.thread.bridgetTask !== undefined) {
+    const task = projection.thread.bridgetTask;
+    return {
+      status: bridgetTaskStatus(task.status),
+      startedAt:
+        task.started_at === null
+          ? null
+          : DateTime.formatIso(DateTime.makeUnsafe(task.started_at * 1000)),
+      completedAt:
+        task.completed_at === null
+          ? null
+          : DateTime.formatIso(DateTime.makeUnsafe(task.completed_at * 1000)),
+    };
+  }
   if (!isProviderNativeSubagentThread(projection.thread)) return null;
   const node = projection.nodes.findLast(
     (candidate) => candidate.kind === "root_turn" && candidate.runId === null,

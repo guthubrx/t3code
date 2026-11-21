@@ -1,3 +1,5 @@
+import bridgetLogoUrl from "../../assets/bridget-logo.svg";
+import { projectBridgetSend } from "./MessagesTimeline.logic";
 import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
 import { WorkLogDetails, WorkLogRow } from "./WorkLog";
 import {
@@ -406,6 +408,8 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   const showWarningIndicator = workEntry.sourceActivityKind === "runtime.warning";
   const showFailedIndicator =
     !showWarningIndicator && workEntryDisplayIndicatesToolFailure(workEntry);
+  const bridgetSend =
+    showWarningIndicator || showFailedIndicator ? null : projectBridgetSend(workEntry);
   const showDestructiveRowStyle =
     !showWarningIndicator &&
     showFailedIndicator &&
@@ -420,8 +424,9 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   const questionHeading = workEntry.questionAnswer
     ? getQuestionTextPreview(workEntry.questionAnswer)
     : "";
-  const previewText =
-    isReasoning && expanded
+  const previewText = bridgetSend
+    ? `Envoi · ${bridgetSend.recipientLabel}`
+    : isReasoning && expanded
       ? workEntry.toolLifecycleStatus === "inProgress"
         ? gt("Thinking")
         : gt("Thought")
@@ -528,9 +533,9 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         ? "text-secondary-label"
         : "text-foreground/80";
   const threadLabel = isReasoning ? null : threadReadLabel(previewText, workEntry, threadTarget, m);
-  const accessiblePreview = [threadLabel?.text ?? previewText, answerPreview]
-    .filter(Boolean)
-    .join(": ");
+  const accessiblePreview = bridgetSend
+    ? `Bridget · Envoi · ${bridgetSend.recipient}`
+    : [threadLabel?.text ?? previewText, answerPreview].filter(Boolean).join(": ");
   const accessibleDisplayText = showFailedIndicator
     ? gt("{label}, tool call failed", { label: accessiblePreview })
     : accessiblePreview;
@@ -554,6 +559,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       data-work-entry-id={workEntry.id}
       data-v2-item-type={workEntry.projectedItem?.item.type}
       data-v2-item-visibility={workEntry.projectedItem?.visibility}
+      data-bridget-send={bridgetSend ? "true" : undefined}
       onClick={canExpandProjectedItem ? toggleExpanded : undefined}
       toggle={rowToggleProps}
       icon={
@@ -562,12 +568,16 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
           role={showFailedIndicator ? "img" : undefined}
           aria-label={showFailedIndicator ? gt("Tool call failed") : undefined}
         >
-          <ToolActivityIconView
-            icon={entryToolIcon}
-            fallbackName={entryIconName}
-            className="block size-4 shrink-0 stroke-2"
-            muted
-          />
+          {bridgetSend ? (
+            <img src={bridgetLogoUrl} alt="" className="size-6 shrink-0" />
+          ) : (
+            <ToolActivityIconView
+              icon={entryToolIcon}
+              fallbackName={entryIconName}
+              className="block size-4 shrink-0 stroke-2"
+              muted
+            />
+          )}
         </span>
       }
       label={

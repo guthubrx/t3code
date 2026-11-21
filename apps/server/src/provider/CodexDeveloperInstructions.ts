@@ -3,9 +3,35 @@ import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeI
 
 import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
+  t3OrchestrationInstructions,
+  type T3DelegationInstructionState,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_SECTIONS,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
+
+/** O(n), over the fixed application text. Keep routing guidance within Codex's byte cap. */
+function orchestrationSections(delegation: T3DelegationInstructionState): readonly string[] {
+  if ((delegation.bridgetDelegationPreference ?? "off") === "off" && delegation.hasT3Mcp !== false)
+    return T3_CODE_ORCHESTRATION_SECTIONS;
+  const encoder = new TextEncoder();
+  const sections: string[] = [];
+  let current = "";
+  let bytes = 0;
+  for (const word of t3OrchestrationInstructions(delegation)
+    .trim()
+    .match(/\S+\s*/g) ?? []) {
+    const wordBytes = encoder.encode(word).length;
+    if (bytes + wordBytes > CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES && current.length > 0) {
+      sections.push(current.trimEnd());
+      current = "";
+      bytes = 0;
+    }
+    current += word;
+    bytes += wordBytes;
+  }
+  if (current.length > 0) sections.push(current.trimEnd());
+  return sections;
+}
 
 /** Codex silently truncates additionalContext values over 1,000 tokens, counted as UTF-8 bytes / 4. */
 export const CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES = 4_000;
@@ -41,12 +67,13 @@ export interface CodexRuntimeInfo {
 export function buildCodexAdditionalContext(
   runtime: CodexRuntimeInfo,
   toolsAvailable: boolean | T3CodeToolAvailability = true,
+  delegation: T3DelegationInstructionState = {},
 ): Record<string, V2TurnStartParams__AdditionalContextEntry> {
   const tools = toolInstructions(toolsAvailable);
   // Split values to fit per-entry caps; number keys because Codex emits them in key order.
   return {
     ...Object.fromEntries(
-      T3_CODE_ORCHESTRATION_SECTIONS.map((section, index) => [
+      orchestrationSections(delegation).map((section, index) => [
         `t3_code_orchestration_${String(index + 1).padStart(2, "0")}`,
         { kind: "application" as const, value: section },
       ]),

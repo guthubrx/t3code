@@ -1,4 +1,5 @@
 import {
+  BridgetSessionIdentity,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
   OrchestrationV2StopWorkflowInput,
@@ -82,6 +83,19 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   dependencies,
 })
   .annotate(Tool.Title, "Get orchestration capabilities")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const BridgetSessionTool = Tool.make("bridget_session", {
+  description:
+    "Attest the calling provider session for the Bridget connector. Takes no thread or identity argument. Refuses external clients and provider sessions that no longer own a live run. Does not launch or orchestrate agents.",
+  parameters: Tool.EmptyParams,
+  success: BridgetSessionIdentity,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
@@ -363,6 +377,7 @@ const EnvironmentUnlinkTool = Tool.make("t3_environment_unlink", {
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileLinksOff);
 
 export const OrchestratorToolkit = Toolkit.make(
+  BridgetSessionTool,
   OrchestratorCapabilitiesTool,
   DelegateTaskTool,
   TaskStatusTool,

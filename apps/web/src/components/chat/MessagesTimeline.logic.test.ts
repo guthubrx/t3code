@@ -1,3 +1,10 @@
+import {
+  hasBridgetEnvelopeHeading,
+  projectBridgetEnvelope,
+  projectBridgetSend,
+  projectBridgetReply,
+  bridgetReplyLabels,
+} from "./MessagesTimeline.logic";
 import { ThreadId, type WorktreeSetupSnapshot } from "@t3tools/contracts";
 import {
   CheckpointRef,
@@ -5182,5 +5189,655 @@ describe("workEntryReadOutput", () => {
         "/workspace/t3code",
       ),
     ).toBe("/workspace/t3code/src/app.ts\n~/.claude/CLAUDE.md\n~/.gitconfig");
+  });
+});
+
+import {
+  createAssistantTextSelector,
+  findAssistantCitationText,
+} from "../../lib/assistantTextSelection";
+
+describe("SPEC143 assistant Bridget replies", () => {
+  const id = "91388c07-f796-47e4-ae0e-41b62b4b54dd";
+  const heading = `↪ Réponse à ${id} (relayée par Bridget) :`;
+  it.each(["\n", "\r\n"])("separates an explicit user note with %j", (newline) => {
+    const agentText = `${heading}${newline}${newline}**Pour l'agent**`;
+    const userText = "Résumé pour toi : **Pour l'utilisateur**";
+    expect(
+      projectBridgetReply(`${agentText}${newline}${newline}---${newline}${newline}${userText}`),
+    ).toEqual({
+      recipient: id,
+      agentText,
+      userText,
+    });
+  });
+  it.each(["Pour toi : texte", "**Résumé pour toi :** texte", "**Pour toi :** texte"])(
+    "accepts the explicit user label %s",
+    (note) => {
+      expect(projectBridgetReply(`${heading}\n\nAgent\n\n---\n\n${note}`)?.userText).toBe(note);
+    },
+  );
+  it.each([
+    `Intro\n\n${heading}\n\nAgent`,
+    `> ${heading}\n\nAgent`,
+    `\`\`\`\n${heading}\n\nAgent\n\`\`\``,
+    `↪ Réponse à quelqu'un (relayée par Bridget) :\n\nAgent`,
+    `${heading}\nAgent`,
+    `${heading.toLowerCase()}\n\nAgent`,
+    `${heading}\n\nAgent\n\n\`\`\`markdown\n---\n\nRésumé pour toi : ouvert`,
+    `${heading}\n\nAgent\n\n\`\`\`bad\`info\n---\n\nRésumé pour toi : ambigu\n\`\`\``,
+    `${heading}\n\nAgent\n\nRésumé pour toi : note sans séparation`,
+    `${heading}\n\nAgent\n\n---\n\n**Résumé pour toi : cette note utilisateur**`,
+    `${heading}\n\nAgent\n\n---\n\nRésumé pour toi: cette note utilisateur`,
+    `${heading}\n\nAgent\n\n---\n\n### Résumé pour toi : cette note utilisateur`,
+    `${heading}\n\nAgent\n\n---\n\nRésumé\u00a0pour\u00a0toi : cette note utilisateur`,
+    `${heading}\n\nAgent\n\n---\n\nPour\ttoi : cette note utilisateur`,
+    `${heading}\n\nAgent\n\n---\n\nRésumé pour toi : A\n\n---\n\nPour toi : B`,
+  ])("keeps an ambiguous or noncanonical reply native", (text) => {
+    expect(projectBridgetReply(text)).toBeNull();
+  });
+  it("does not mistake a user-note example in fenced code for a note", () => {
+    const text = `${heading}\n\nAgent\n\n\`\`\`markdown\n---\n\nRésumé pour toi : exemple\n\`\`\``;
+    expect(projectBridgetReply(text)).toEqual({ recipient: id, agentText: text, userText: null });
+  });
+  it.each([
+    "[docs]: https://example.test/docs",
+    "[d\\]ocs]: https://example.test/docs",
+    "[docs\n name]: https://example.test/docs",
+    "> [docs]: https://example.test/docs",
+    "- [docs]: https://example.test/docs",
+    "[^1]: note definition",
+    "<div>HTML block",
+    "<!-- HTML comment",
+  ])("keeps cross-boundary Markdown constructs native: %s", (definition) => {
+    expect(
+      projectBridgetReply(
+        `${heading}\n\nAgent\n\n${definition}\n\n---\n\nRésumé pour toi : [Voir][docs]`,
+      ),
+    ).toBeNull();
+  });
+  it("requires the original full citation stream for repeated text in the visible note", () => {
+    const note = "Résumé pour toi : Quote";
+    const full = `${heading}\n${note}\n${note}`;
+    const onlyNote = createAssistantTextSelector(note, note.indexOf("Quote"), note.length)!;
+    expect(findAssistantCitationText(full, onlyNote)).toBeNull();
+    const quoteStart = full.lastIndexOf("Quote");
+    const original = createAssistantTextSelector(full, quoteStart, quoteStart + 5)!;
+    expect(findAssistantCitationText(full, original)).toEqual({
+      start: original.start,
+      end: original.end,
+    });
+  });
+  it("associates only a prior canonical direct sender with the matching reply", () => {
+    const message = (key: string, role: "user" | "assistant", text: string) => ({
+      id: key,
+      kind: "message" as const,
+      createdAt: "2026-10-07T00:00:00Z",
+      message: {
+        id: MessageId.make(key),
+        role,
+        text,
+        runId: null,
+        createdAt: "2026-10-07T00:00:00Z",
+        updatedAt: "2026-10-07T00:00:00Z",
+        streaming: false,
+      },
+    });
+    const reply = (key: string) => message(key, "assistant", `${heading}\n\nAgent`);
+    const labels = bridgetReplyLabels([
+      reply("before"),
+      message(
+        "spoof",
+        "user",
+        `Intro\n\n💬 Message Bridget de Mauvais (${id}) (id notice) :\n\nCorps`,
+      ),
+      reply("spoofed"),
+      message(
+        "source",
+        "user",
+        `💬 Message Bridget de wild4-camera (${id}) (id notice) :\n\nCorps`,
+      ),
+      reply("after"),
+      message("future", "user", `💬 Message Bridget de Nouveau (${id}) (id notice) :\n\nCorps`),
+    ]);
+    expect([...labels]).toEqual([["after", "wild4-camera"]]);
+    expect(bridgetReplyLabels([reply("another-thread")]).size).toBe(0);
+    expect(
+      bridgetReplyLabels([
+        message("uuid-only", "user", `💬 Message Bridget de ${id} (id notice) :\n\nCorps`),
+        reply("unnamed"),
+      ]).size,
+    ).toBe(0);
+    expect(
+      bridgetReplyLabels([
+        message("uuid-label", "user", `💬 Message Bridget de ${id} (${id}) (id notice) :\n\nCorps`),
+        reply("uuid-label-reply"),
+      ]).size,
+    ).toBe(0);
+  });
+});
+
+describe("SPEC143 outgoing Bridget presentation", () => {
+  it.each(["bridget.bridget_send", "mcp__bridget__bridget_send"])(
+    "reads the V2 normalized tool identity and receipt for %s",
+    (toolName) => {
+      const source = makeStreamingTimelineFixture().visibleTurnItems[0]!.item;
+      const item = {
+        ...source,
+        type: "dynamic_tool" as const,
+        providerThreadId: null,
+        toolName,
+        input: { to: "Atelier", body: "Corps conservé" },
+        output: { status: "accepted" },
+        status: "completed" as const,
+      };
+      const entry = {
+        itemType: "dynamic_tool" as const,
+        tone: "tool" as const,
+        structuredPayload: item,
+      };
+      expect(projectBridgetSend(entry)).toEqual({
+        recipient: "Atelier",
+        recipientLabel: "Atelier",
+      });
+      expect(projectBridgetSend({ ...entry, tone: "error" })).toBeNull();
+      expect(
+        projectBridgetSend({ ...entry, structuredPayload: { ...item, status: "failed" } }),
+      ).toBeNull();
+      expect(
+        projectBridgetSend({ ...entry, structuredPayload: { ...item, outputOmitted: true } }),
+      ).toBeNull();
+      expect(
+        projectBridgetSend({
+          ...entry,
+          structuredPayload: { ...item, toolName: "other.bridget_send" },
+        }),
+      ).toBeNull();
+      expect(
+        projectBridgetSend({
+          ...entry,
+          structuredPayload: { ...item, output: { status: "unknown_recipient" } },
+        }),
+      ).toBeNull();
+      expect(
+        projectBridgetSend({
+          ...entry,
+          structuredPayload: { ...item, output: [{ type: "text", text: '{"status":"accepted"}' }] },
+        }),
+      ).not.toBeNull();
+    },
+  );
+  const base = {
+    id: "send",
+    createdAt: "2026-10-07T00:00:00Z",
+    label: "MCP tool",
+    tone: "tool",
+    itemType: "mcp_tool_call",
+    toolLifecycleStatus: "completed",
+  } as const;
+  const parameters = { to: "Atelier politique", body: "  Corps exact\n\nPRIVATE_BODY  " };
+  const codex = {
+    type: "mcpToolCall",
+    server: "bridget",
+    tool: "bridget_send",
+    arguments: parameters,
+    result: { structuredContent: { status: "in_flight" } },
+  };
+  const claude = {
+    toolName: "mcp__bridget__bridget_send",
+    input: parameters,
+    result: { content: JSON.stringify({ status: "accepted" }), is_error: false },
+  };
+
+  it.each([
+    codex,
+    claude,
+    {
+      ...codex,
+      result: { content: [{ type: "text", text: JSON.stringify({ status: "accepted" }) }] },
+    },
+    {
+      ...claude,
+      result: { content: [{ type: "text", text: JSON.stringify({ status: "in_flight" }) }] },
+    },
+  ])("projects only an attested identity and result with an honest recipient", (toolData) => {
+    expect(projectBridgetSend({ ...base, toolData })).toEqual({
+      recipient: parameters.to,
+      recipientLabel: parameters.to,
+    });
+  });
+  it("keeps the full UUID accessible without inventing a name", () => {
+    const to = "91388c07-f796-47e4-ae0e-41b62b4b54dd";
+    expect(
+      projectBridgetSend({ ...base, toolData: { ...codex, arguments: { ...parameters, to } } }),
+    ).toEqual({ recipient: to, recipientLabel: "91388c07…" });
+  });
+  it("only allows missing result while the attested call is running", () => {
+    const { result: _result, ...toolData } = codex;
+    expect(
+      projectBridgetSend({ ...base, toolLifecycleStatus: "inProgress", toolData }),
+    ).not.toBeNull();
+    expect(projectBridgetSend({ ...base, toolData })).toBeNull();
+  });
+  it.each([
+    { ...codex, server: "other" },
+    { ...codex, tool: "bridget_thread" },
+    { ...claude, toolName: "bridget_send" },
+    { ...codex, type: "other" },
+    { ...codex, toolName: "mcp__other__bridget_send" },
+    { ...claude, type: "mcpToolCall", server: "other", tool: "run_shell" },
+    { ...claude, server: "other" },
+    { ...claude, tool: "bridget_send" },
+    { ...codex, isError: "true" },
+    { ...claude, is_error: "true" },
+    { ...claude, result: { content: JSON.stringify({ status: "accepted" }), is_error: "true" } },
+    { ...codex, result: { structuredContent: { status: "accepted", isError: "true" } } },
+    { ...codex, result: { content: JSON.stringify({ status: "accepted", isError: "true" }) } },
+    { ...claude, result: { content: JSON.stringify({ status: "accepted", is_error: null }) } },
+    { ...codex, status: "failed" },
+    { ...codex, result: { structuredContent: { status: "accepted", isError: true } } },
+    { ...codex, result: { structuredContent: { status: "accepted", error: "refused" } } },
+    { ...codex, arguments: { ...parameters, to: null } },
+    { ...codex, arguments: { to: parameters.to } },
+    { ...codex, arguments: { ...parameters, to: "" } },
+    { ...codex, result: { structuredContent: { status: "unknown_recipient" } } },
+    { ...codex, result: { structuredContent: { status: "cross_project_reason_required" } } },
+    { ...codex, result: { structuredContent: { status: "envelope_mismatch" } } },
+    { ...codex, result: { structuredContent: { status: "delivered" } } },
+    { ...codex, result: { structuredContent: { status: "accepted" }, isError: true } },
+    { ...claude, result: { content: JSON.stringify({ status: "accepted" }), is_error: true } },
+    { ...codex, result: { content: "not JSON" } },
+    {
+      ...codex,
+      result: {
+        structuredContent: { status: "accepted" },
+        content: [{ type: "text", text: JSON.stringify({ status: "unknown_recipient" }) }],
+      },
+    },
+    { ...codex, error: { message: "transport failed" } },
+    { ...codex, result: { content: [{ type: "image", data: "image" }] } },
+  ])("keeps unsupported, failed and ambiguous data native: %j", (toolData) => {
+    expect(projectBridgetSend({ ...base, toolData })).toBeNull();
+  });
+  it("keeps technical failure native even when the MCP result says accepted", () => {
+    expect(
+      projectBridgetSend({ ...base, toolLifecycleStatus: "failed", toolData: codex }),
+    ).toBeNull();
+    expect(projectBridgetSend({ ...base, tone: "error", toolData: codex })).toBeNull();
+  });
+});
+
+describe("SPEC137/SPEC139 Bridget envelope heading", () => {
+  it.each([
+    "💬 Message Bridget de wild2-marketing (d842f5d4-5456-49c5-a82b-68caacf94a1d) (id mcp-48328-6ac45cb8-5, reply=no) :",
+    "💬 Message Bridget de 29aaed9b-9f6f-4849-87a5-1a23bbe01948 (id t3-test) :",
+    "🔔 Notification Bridget (id bridget-observation:test) :",
+    "📥 3 messages Bridget groupés dans ce tour (reply=no) :",
+    "🧵 Sollicitation Bridget dans le fil c0d7a706-4d53-4917-8592-5081411d83a5 (nouveautés jusqu'à 3, id thread-notice:c0d7a706:agent:2) :",
+    "🔔 3 notifications Bridget groupées dans ce tour :",
+  ])("recognizes a separated first heading: %s", (heading) => {
+    expect(hasBridgetEnvelopeHeading(`${heading}\n\nCorps intact.`)).toBe(true);
+  });
+
+  it.each([
+    "Texte normal\n\nCorps intact.",
+    "💬 Message Bridget de agent :\n\nCorps intact.",
+    "💬 Message Bridget de agent (id test) :\nCorps sans séparation.",
+    "> 💬 Message Bridget de agent (id test) :\n\nCitation.",
+    "```\n💬 Message Bridget de agent (id test) :\n\nCode.\n```",
+    "Introduction\n\n💬 Message Bridget de agent (id test) :\n\nCorps.",
+    `💬 Message Bridget de ${"x".repeat(1100)} (id test) :\n\nCorps.`,
+    "🧵 Sollicitation Bridget dans le fil exemple :\n\nCorps.",
+    "🧵 Sollicitation Bridget dans le fil exemple (nouveautés jusqu'à 3, id notice) :\nCorps.",
+    "> 🧵 Sollicitation Bridget dans le fil exemple (nouveautés jusqu'à 3, id notice) :\n\nCitation.",
+    "🔔 notifications Bridget groupées dans ce tour :\n\nCorps.",
+    "🔔 0 notifications Bridget groupées dans ce tour :\n\nCorps.",
+    "Introduction\n\n🔔 3 notifications Bridget groupées dans ce tour :\n\nCorps.",
+    `🧵 Sollicitation Bridget dans le fil ${"x".repeat(1100)} (nouveautés jusqu'à 3, id notice) :\n\nCorps.`,
+  ])("does not dim ordinary or ambiguous text: %s", (text) => {
+    expect(hasBridgetEnvelopeHeading(text)).toBe(false);
+  });
+
+  it("recognizes CRLF-separated headings", () => {
+    const text = "💬 Message Bridget de agent (id test) :\r\n\r\nCorps **intact**.";
+    expect(hasBridgetEnvelopeHeading(text)).toBe(true);
+  });
+
+  it.each([
+    "🧵 Sollicitation Bridget dans le fil exemple (nouveautés jusqu'à 465, id thread-notice:exemple:agent:126) :",
+    "🔔 2 notifications Bridget groupées dans ce tour :",
+  ])("recognizes new formats with CRLF: %s", (heading) => {
+    expect(hasBridgetEnvelopeHeading(`${heading}\r\n\r\nCorps intact.`)).toBe(true);
+  });
+});
+
+describe("SPEC140 compact Bridget projection", () => {
+  it.each([
+    [
+      "💬 Message Bridget de psychologie (91388c07-f796-47e4-ae0e-41b62b4b54dd) (id test, reply=no) :",
+      "psychologie",
+      "Message",
+    ],
+    [
+      "💬 Message Bridget de 91388c07-f796-47e4-ae0e-41b62b4b54dd (id test) :",
+      "Bridget",
+      "Réponse attendue",
+    ],
+    ["🔔 Notification Bridget (id bridget-observation:test) :", "Bridget", "Notification"],
+    ["📥 3 messages Bridget groupés dans ce tour (reply=no) :", "Bridget", "3 messages"],
+    [
+      "🧵 Sollicitation Bridget dans le fil abc (nouveautés jusqu'à 3, id notice) :",
+      "Fil partagé",
+      "Nouveautés",
+    ],
+    ["🔔 2 notifications Bridget groupées dans ce tour :", "Bridget", "2 notifications"],
+  ])("projects factual labels for %s", (heading, label, kind) => {
+    const text = `${heading}\n\nTexte **intact**. action blocker decision history`;
+    expect(projectBridgetEnvelope(text)).toMatchObject({
+      label,
+      kind,
+      readableText: "Texte **intact**. action blocker decision history",
+    });
+    expect(text).toBe(`${heading}\n\nTexte **intact**. action blocker decision history`);
+  });
+
+  it.each([
+    "> 💬 Message Bridget de agent (id test) :\n\nCitation",
+    "Intro\n\n💬 Message Bridget de agent (id test) :\n\nTexte",
+    "💬 Message Bridget de agent (id test) :\nTexte",
+    "```\n💬 Message Bridget de agent (id test) :\n\nCode",
+    `💬 Message Bridget de ${"x".repeat(1100)} (id test) :\n\nTexte`,
+  ])("leaves ordinary, quoted and incomplete messages alone", (text) => {
+    expect(projectBridgetEnvelope(text)).toBeNull();
+  });
+
+  it("accepts CRLF without altering the readable body", () => {
+    expect(
+      projectBridgetEnvelope("💬 Message Bridget de agent (id test, reply=no) :\r\n\r\nA\r\nB")
+        ?.readableText,
+    ).toBe("A\r\nB");
+  });
+
+  it("removes only a closed final transport suffix", () => {
+    const heading = "💬 Message Bridget de agent (id test, reply=no) :\n\n";
+    const footer =
+      "Pas d'accusé de réception : n'envoie aucun « bien reçu », même pour annoncer ton silence. Ce n'est pas une absence de tâche : si ce message demande une action, fais-la. Ta réponse finale ne sera pas relayée ; pour transmettre un résultat à l'expéditeur, fais un nouvel envoi Bridget.";
+    expect(projectBridgetEnvelope(`${heading}Preuve\n\n${footer}`)?.readableText).toBe("Preuve");
+    expect(
+      projectBridgetEnvelope(`${heading}Preuve\n\n${footer}\nTexte après.`)?.readableText,
+    ).toBe(`Preuve\n\n${footer}\nTexte après.`);
+    expect(projectBridgetEnvelope(`${heading}Preuve\n\nSuffixe inconnu.`)?.readableText).toBe(
+      "Preuve\n\nSuffixe inconnu.",
+    );
+  });
+
+  it("keeps human labels with parentheses and hides only a final UUID", () => {
+    expect(
+      projectBridgetEnvelope(
+        "💬 Message Bridget de Agent (1157) (91388c07-f796-47e4-ae0e-41b62b4b54dd) (id test, reply=no) :\n\nTexte",
+      )?.label,
+    ).toBe("Agent (1157)");
+  });
+
+  it.each(
+    ["codex", "claude", "cursor"].flatMap((provider) =>
+      [true, false].flatMap((named) => [true, false].map((reply) => ({ provider, named, reply }))),
+    ),
+  )(
+    "projects the real delegated parent: $provider named=$named reply=$reply",
+    ({ provider, named, reply }) => {
+      const id = "91388c07-f796-47e4-ae0e-41b62b4b54dd";
+      const sender = `${named ? "psychologie (" : ""}${id}${named ? ")" : ""} (via sous-agent ${provider} 0123456789abcdef)`;
+      const footer = reply
+        ? `— Réponds dans ce tour : Bridget transmettra ta réponse finale à ${id}. Elle reste aussi affichée à l'utilisateur dans ce fil : commence-la par « ↪ Réponse à ${id} (relayée par Bridget) : » pour qu'il sache qu'elle ne lui est pas adressée.`
+        : "Pas d'accusé de réception : n'envoie aucun « bien reçu », même pour annoncer ton silence. Ce n'est pas une absence de tâche : si ce message demande une action, fais-la. Ta réponse finale ne sera pas relayée ; pour transmettre un résultat à l'expéditeur, fais un nouvel envoi Bridget.";
+      const text = `💬 Message Bridget de ${sender} (id test${reply ? "" : ", reply=no"}) :\n\nPreuve\n\n${footer}`;
+      expect(projectBridgetEnvelope(text)).toMatchObject({
+        label: named ? "psychologie" : "Bridget",
+        kind: reply ? "Réponse attendue" : "Message",
+        readableText: "Preuve",
+      });
+      expect(text).toContain(sender);
+    },
+  );
+
+  it.each([
+    "(via sous-agent gemini 0123456789abcdef)",
+    "(via sous-agent codex child-42)",
+    "(via sous-agent codex 0123456789abcde)",
+    "(via sous-agent codex 0123456789abcdeg)",
+    "(via sous-agent codex 0123456789abcdef",
+    "(via sous-agent codex 0123456789abcdef) autre texte",
+  ])("keeps an unknown, malformed or non-final delegated suffix: %s", (suffix) => {
+    const sender = `psychologie (91388c07-f796-47e4-ae0e-41b62b4b54dd) ${suffix}`;
+    expect(
+      projectBridgetEnvelope(`💬 Message Bridget de ${sender} (id test, reply=no) :\n\nPreuve`)
+        ?.label,
+    ).toBe(sender);
+  });
+
+  it("does not remove trailing whitespace without a closed reply suffix", () => {
+    const body = "Corps avec blancs finaux\n\n";
+    expect(
+      projectBridgetEnvelope(`💬 Message Bridget de agent sans identité (id test) :\n\n${body}`)
+        ?.readableText,
+    ).toBe(body);
+  });
+
+  it.each([
+    [
+      "🔔 Notification Bridget (id observation:test) :",
+      "\n\nPas d'accusé de réception à envoyer. Agis seulement si ce fait change ce que tu dois faire ; informe l'utilisateur si utile.",
+    ],
+    [
+      "🧵 Sollicitation Bridget dans le fil abc (nouveautés jusqu'à 3, id notice) :",
+      "\n\nConsulte ce fil avec l'outil bridget_thread (read, puis ack) ; publie dans le fil si utile (post). Ne fais pas de réponse directe à cette alerte : le pont ne relaie pas ta réponse finale.",
+    ],
+    [
+      "📥 3 messages Bridget groupés dans ce tour (reply=no) :",
+      "\nPas d'accusé de réception pour ces messages : n'envoie aucun « bien reçu ». Ce n'est pas une absence de tâche : si un message demande une action, fais-la. Le pont ne relaie pas ta réponse finale pour ce tour ; pour transmettre un résultat à un expéditeur, fais un nouvel envoi Bridget.",
+    ],
+    [
+      "🔔 2 notifications Bridget groupées dans ce tour :",
+      "\nPas d'accusé de réception à envoyer. Agis seulement si ces faits changent ce que tu dois faire ; informe l'utilisateur si utile.",
+    ],
+    [
+      "💬 Message Bridget de agent (91388c07-f796-47e4-ae0e-41b62b4b54dd) (id test) :",
+      "\n\n— Réponds dans ce tour : Bridget transmettra ta réponse finale à 91388c07-f796-47e4-ae0e-41b62b4b54dd. Elle reste aussi affichée à l'utilisateur dans ce fil : commence-la par « ↪ Réponse à 91388c07-f796-47e4-ae0e-41b62b4b54dd (relayée par Bridget) : » pour qu'il sache qu'elle ne lui est pas adressée.",
+    ],
+  ])("strips only the complete final adapter footer: %s", (heading, suffix) => {
+    expect(projectBridgetEnvelope(`${heading}\n\nCorps${suffix}`)?.readableText).toBe("Corps");
+    expect(
+      projectBridgetEnvelope(`${heading}\r\n\r\nCorps${suffix.replaceAll("\n", "\r\n")}`)
+        ?.readableText,
+    ).toBe("Corps");
+    const unknown = `Corps${suffix.slice(0, -1)}`;
+    expect(projectBridgetEnvelope(`${heading}\n\n${unknown}`)?.readableText).toBe(unknown);
+  });
+
+  it.each(["Organisation politique", 'Titre "cité" \\ utile', "<img onerror=alert(1)> 🧵"])(
+    "consumes a valid bounded JSON thread title: %s",
+    (title) => {
+      const heading =
+        "🧵 Sollicitation Bridget dans le fil abc (nouveautés jusqu'à 3, id notice) :\n\n";
+      const text = `${heading}Titre du fil Bridget : ${JSON.stringify(title)}\n\nCorps`;
+      expect(projectBridgetEnvelope(text)).toMatchObject({
+        label: title,
+        kind: "Nouveautés",
+        readableText: "Corps",
+      });
+      expect(text.endsWith("\n\nCorps")).toBe(true);
+    },
+  );
+
+  it.each([
+    '""',
+    '"    "',
+    "null",
+    '{"title":"pas une chaîne"}',
+    '"JSON non fermé',
+    JSON.stringify("x".repeat(201)),
+    JSON.stringify("ligne\n suivante"),
+    JSON.stringify("bidi\u202e renversé"),
+  ])("keeps invalid title metadata visible: %s", (value) => {
+    const body = `Titre du fil Bridget : ${value}\n\nCorps`;
+    expect(
+      projectBridgetEnvelope(
+        `🧵 Sollicitation Bridget dans le fil abc (nouveautés jusqu'à 3, id notice) :\n\n${body}`,
+      ),
+    ).toMatchObject({ label: "Fil partagé", readableText: body });
+  });
+
+  it("ignores title metadata outside the leading thread position", () => {
+    const body = 'Introduction\n\nTitre du fil Bridget : "Un faux titre"\n\nCorps';
+    expect(
+      projectBridgetEnvelope(
+        `🧵 Sollicitation Bridget dans le fil abc (nouveautés jusqu'à 3, id notice) :\n\n${body}`,
+      ),
+    ).toMatchObject({ label: "Fil partagé", readableText: body });
+    const direct = 'Titre du fil Bridget : "Un faux titre"\n\nCorps';
+    expect(
+      projectBridgetEnvelope(`💬 Message Bridget de agent (id test, reply=no) :\n\n${direct}`),
+    ).toMatchObject({ label: "agent", readableText: direct });
+  });
+
+  it("uses Unicode character count and CRLF title separators", () => {
+    const title = "🧵".repeat(200);
+    expect(
+      projectBridgetEnvelope(
+        `🧵 Sollicitation Bridget dans le fil abc (nouveautés jusqu'à 3, id notice) :\r\n\r\nTitre du fil Bridget : ${JSON.stringify(title)}\r\n\r\nCorps`,
+      ),
+    ).toMatchObject({ label: title, readableText: "Corps" });
+  });
+});
+
+describe("SPEC141 direct message batches", () => {
+  const notice =
+    "Pas d'accusé de réception pour ces messages : n'envoie aucun « bien reçu ». Ce n'est pas une absence de tâche : si un message demande une action, fais-la. Le pont ne relaie pas ta réponse finale pour ce tour ; pour transmettre un résultat à un expéditeur, fais un nouvel envoi Bridget.";
+  const members = [
+    {
+      sender: "Atelier interface (11111111-1111-1111-1111-111111111111)",
+      text: "**Premier**\n\nAvec blancs finaux\n",
+    },
+    { sender: "Atelier coordination", text: "" },
+    { sender: "Atelier interface", text: "🧵".repeat(150) + "\nLong corps" },
+  ];
+  function batch(items = members, total = items.length) {
+    return (
+      `📥 ${total} messages Bridget groupés dans ce tour (reply=no) :\n` +
+      items
+        .map(
+          (item, index) =>
+            `\n── ${index + 1}/${total} — de ${item.sender} (id repeated-id) ──\n${item.text}\n`,
+        )
+        .join("") +
+      `\n${notice}`
+    );
+  }
+
+  it.each(["\n", "\r\n"])(
+    "projects the real producer format and preserves bodies (%j)",
+    (newline) => {
+      const text = batch().replaceAll("\n", newline);
+      const projection = projectBridgetEnvelope(text);
+      expect(projection?.isDirectBatch).toBe(true);
+      expect(projection?.messages).toEqual(
+        members.map((item, index) => ({
+          key: String(index + 1),
+          label: index === 0 ? "Atelier interface" : item.sender,
+          text: item.text.replaceAll("\n", newline),
+          preview: [...item.text.replaceAll("\n", newline)].slice(0, 120).join(""),
+        })),
+      );
+    },
+  );
+
+  it.each(["\n", "\r\n"])(
+    "preserves a body's terminal CR before the envelope delimiter (%j)",
+    (newline) => {
+      const text = batch([
+        { sender: "Atelier", text: "A\r" },
+        { sender: "Suite", text: "B\r" },
+      ]).replaceAll("\n", newline);
+      expect(projectBridgetEnvelope(text)?.messages?.map((message) => message.text)).toEqual([
+        "A\r",
+        "B\r",
+      ]);
+    },
+  );
+
+  it("rejects mixed structural newlines without losing the readable body", () => {
+    const raw = batch().replace("(id repeated-id) ──\n", "(id repeated-id) ──\r\n");
+    expect(projectBridgetEnvelope(raw)?.messages).toBeUndefined();
+  });
+
+  it("keeps unknown identities and long supplied names, without inventing names", () => {
+    const sender = "91388c07-f796-47e4-ae0e-41b62b4b54dd";
+    const longName = "Un nom réel ".repeat(40);
+    expect(
+      projectBridgetEnvelope(
+        batch([
+          { sender, text: "Preuve" },
+          { sender: longName, text: "Suite" },
+        ]),
+      )?.messages?.map((item) => item.label),
+    ).toEqual([sender, longName]);
+  });
+
+  it.each([" (11111111-1111-1111-1111-111111111111)", " (via sous-agent codex 0123456789abcdef)"])(
+    "falls back if cleaning leaves no sender: %s",
+    (sender) => {
+      expect(
+        projectBridgetEnvelope(batch([{ sender, text: "Corps intact" }]))?.messages,
+      ).toBeUndefined();
+    },
+  );
+
+  it.each([
+    (text: string) => text.replace("📥 3", "📥 4"),
+    (text: string) => text.replace("── 2/3", "── 1/3"),
+    (text: string) => text.replace("── 2/3", "── 2/4"),
+    (text: string) => text.replace("── 2/3", "── 4/3"),
+    (text: string) => text.replace("— de Atelier coordination", "— de "),
+    (text: string) => text.replace("**Premier**", "Texte\n── séparateur similaire dans le corps"),
+    (text: string) => text.replace("Atelier coordination", "x".repeat(1100)),
+    (text: string) => text.replace("\n── 1/3", "\nIntroduction\n── 1/3"),
+    (text: string) => text.replace("── 2/3", "─ 2/3"),
+  ])("falls back to the complete readable body on ambiguous structure %#", (change) => {
+    const text = change(batch());
+    const projected = projectBridgetEnvelope(text);
+    expect(projected?.isDirectBatch).toBe(true);
+    expect(projected?.messages).toBeUndefined();
+    expect(projected?.readableText).toBe(text.slice(text.indexOf("\n\n") + 2, -notice.length - 1));
+  });
+
+  it("preserves unknown final instructions and interior transport notices", () => {
+    const text = batch([{ sender: "Atelier", text: `Preuve\n${notice}\nSuite` }]);
+    expect(projectBridgetEnvelope(text)?.messages?.[0]?.text).toBe(`Preuve\n${notice}\nSuite`);
+    const unknown = text.slice(0, -1) + "!";
+    expect(projectBridgetEnvelope(unknown)?.readableText).toContain(notice.slice(0, -1) + "!");
+    expect(projectBridgetEnvelope(unknown)?.messages).toBeUndefined();
+  });
+
+  it("does not project notification batches as direct members", () => {
+    const projection = projectBridgetEnvelope(
+      "🔔 2 notifications Bridget groupées dans ce tour :\n\n── 1/2 (id a) ──\nObservation\n",
+    );
+    expect(projection?.messages).toBeUndefined();
+    expect(projection?.isDirectBatch).toBeUndefined();
+  });
+
+  it("preserves the unitary sender rule and removes only one delegated suffix", () => {
+    const sender =
+      "Atelier (via sous-agent codex 0123456789abcdef) (via sous-agent codex fedcba9876543210)";
+    expect(
+      projectBridgetEnvelope(`💬 Message Bridget de ${sender} (id test, reply=no) :\n\nCorps`)
+        ?.label,
+    ).toBe("Atelier (via sous-agent codex 0123456789abcdef)");
+  });
+
+  it("rejects an overlong outer header without truncating the source", () => {
+    const text = `📥 ${"1".repeat(1100)} messages Bridget groupés dans ce tour (reply=no) :\n\nCorps`;
+    expect(projectBridgetEnvelope(text)).toBeNull();
   });
 });

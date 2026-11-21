@@ -263,6 +263,9 @@ interface ChatMarkdownProps {
   className?: string;
   lineBreaks?: boolean;
   parseRawHtml?: boolean;
+  /** Read remote transcript Markdown without filesystem, media, shell or link actions. */
+  inert?: boolean;
+  /** Append a prompt that invokes a newly created artifact-template skill. */
   onUseArtifactTemplate?: ((template: CodexArtifactTemplate) => void) | undefined;
   onRunShellCommand?: ((command: string) => void) | undefined;
   imageBaseDir?: string | undefined;
@@ -544,6 +547,7 @@ function useChatMarkdownState({
   renderContextReference,
   headingLevelOffset = 0,
   sourceControlMedia = false,
+  inert = false,
   sourceControlMediaRepository,
 }: ChatMarkdownProps) {
   const gt = useGT();
@@ -1034,12 +1038,13 @@ function useChatMarkdownState({
     inlineCodeFileLinkMetaByText,
     inline,
     mathEnabled,
+    inert,
     isStreaming,
     linkTargetPreference,
     markdownFileLinkMetaByHref,
-    onTaskListChange,
-    onUseArtifactTemplate,
-    onRunShellCommand,
+    onTaskListChange: inert ? undefined : onTaskListChange,
+    onUseArtifactTemplate: inert ? undefined : onUseArtifactTemplate,
+    onRunShellCommand: inert ? undefined : onRunShellCommand,
     openChangeRequestLink,
     openIssueLink,
     openDeferredMarkdownLink,
@@ -1053,7 +1058,7 @@ function useChatMarkdownState({
     resolvedTheme,
     pullRequestsEnabled,
     issuesEnabled,
-    skills,
+    skills: inert ? EMPTY_MARKDOWN_SKILLS : skills,
     threadRef,
     updateThreadPullRequestLink,
   };
@@ -1106,9 +1111,9 @@ const CHAT_MARKDOWN_COMPONENTS = {
   h5: markdownHeadingRenderer(5),
   h6: markdownHeadingRenderer(6),
   div: function MarkdownDiv({ node, children, ...props }) {
-    const { onUseArtifactTemplate } = use(ChatMarkdownRendererContext);
+    const { inert, onUseArtifactTemplate } = use(ChatMarkdownRendererContext);
     const artifactTemplate = artifactTemplateFromHastProperties(node?.properties);
-    if (artifactTemplate) {
+    if (artifactTemplate && !inert) {
       return (
         <CodexArtifactTemplateCard template={artifactTemplate} onUse={onUseArtifactTemplate} />
       );
@@ -1227,8 +1232,10 @@ const CHAT_MARKDOWN_COMPONENTS = {
       updateThreadPullRequestLink,
       fileLinkChip,
       renderContextReference,
+      inert,
     } = use(ChatMarkdownRendererContext);
     const text = use(ChatMarkdownTextContext);
+    if (inert) return <span>{children}</span>;
     const citation = href ? parseAssistantCitationHref(href) : null;
     const before = node?.position?.start.offset;
     const after = node?.position?.end.offset;
@@ -1533,8 +1540,15 @@ const CHAT_MARKDOWN_COMPONENTS = {
     );
   },
   code: function MarkdownCode({ node, children, className, ...props }) {
-    const { cwd, imageBaseDir, inlineCodeFileLinkMetaByText, fileLinkChip, mathEnabled, inline } =
-      use(ChatMarkdownRendererContext);
+    const {
+      cwd,
+      imageBaseDir,
+      inlineCodeFileLinkMetaByText,
+      fileLinkChip,
+      mathEnabled,
+      inline,
+      inert,
+    } = use(ChatMarkdownRendererContext);
     const math = mathEnabled ? mathKind(className) : null;
     if (math) {
       return (
@@ -1545,7 +1559,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
         />
       );
     }
-    if (node?.properties?.dataInlineCode != null) {
+    if (!inert && node?.properties?.dataInlineCode != null) {
       const codeText = nodeToPlainText(children);
       const fileLinkMeta =
         inlineCodeFileLinkMetaByText.get(codeText.trim()) ??
@@ -1582,7 +1596,11 @@ const CHAT_MARKDOWN_COMPONENTS = {
       renderContextReference,
       fileLinkChip,
       resolvedTheme,
+      inert,
     } = use(ChatMarkdownRendererContext);
+    if (inert) {
+      return <span>{alt ? `[image: ${alt}]` : "[image]"}</span>;
+    }
     const imageExpand = use(MarkdownLinkContext) ? undefined : expandMedia;
     const contextReference = typeof src === "string" ? parseComposerContextHref(src) : null;
     if (contextReference) {
@@ -1777,8 +1795,10 @@ const CHAT_MARKDOWN_COMPONENTS = {
       onRunShellCommand,
       inline,
       mathEnabled,
+      inert,
     } = use(ChatMarkdownRendererContext);
     const text = use(ChatMarkdownTextContext);
+    if (inert) return <pre {...props}>{children}</pre>;
     const codeBlock = extractCodeBlock(children);
     if (!codeBlock) {
       return <pre {...props}>{children}</pre>;
@@ -1935,12 +1955,13 @@ function ChatMarkdown({
   inline = false,
   lineBreaks = false,
   parseRawHtml = true,
+  inert = false,
   extraRemarkPlugins = EMPTY_REMARK_PLUGINS,
   renderInsights = false,
   ...props
 }: ChatMarkdownProps) {
   const { componentState, handleCopy, markdownRef, localMediaPreview, closeLocalMediaPreview } =
-    useChatMarkdownState({ text, inline, ...props });
+    useChatMarkdownState({ text, inline, inert, ...props });
   const hasInsights = renderInsights && text.includes("★ Insight");
   // Streaming re-renders only the last block; offsets for task edits need the whole text.
   const streamingBlocks =
@@ -2002,7 +2023,7 @@ function ChatMarkdown({
             text={source}
             remarkPlugins={remarkPlugins}
             rehypePlugins={
-              parseRawHtml
+              !inert && parseRawHtml
                 ? CHAT_MARKDOWN_RENDER_REHYPE_PLUGINS
                 : CHAT_MARKDOWN_LITERAL_HTML_REHYPE_PLUGINS
             }

@@ -664,6 +664,8 @@ export default defineConfig({
           "apps/mobile/src/features/threads/ThreadComposer.tsx",
           "apps/mobile/src/components/ComposerSurface.tsx",
           "apps/mobile/src/features/threads/ThreadFeed.tsx",
+          // Native Markdown props cannot consume className.
+          "apps/mobile/src/features/threads/BridgetTaskJournal.tsx",
           "apps/mobile/src/features/threads/ThreadQueueControl.tsx",
           "apps/mobile/src/features/review/ReviewCommentCard.tsx",
           "apps/mobile/src/features/threads/thread-list-v2-items.tsx",

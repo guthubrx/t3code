@@ -4,7 +4,11 @@ import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { SectionHeaderStatus } from "../ui/collapsible-section-header";
-import { SubagentTooltipContent } from "./SubagentTooltipContent";
+import {
+  BridgetTaskIcon,
+  BridgetTaskPlacement,
+  SubagentTooltipContent,
+} from "./SubagentTooltipContent";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -83,6 +87,7 @@ import {
 import { threadEnvironment } from "../../state/threads";
 import { orchestrationEnvironment, threadTitlesRead } from "../../state/orchestration";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { randomUUID } from "~/lib/utils";
 import { useEnvironmentQuery } from "../../state/query";
 import { AgentElapsed } from "./AgentElapsed";
 import { ThreadRelationshipIcon, threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
@@ -504,6 +509,9 @@ export function ThreadRelationshipsPanel(props: {
   const mergeBack = useAtomCommand(threadEnvironment.mergeBack);
   const stopSession = useAtomCommand(threadEnvironment.stopSession);
   const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn);
+  const cancelNative = useAtomCommand(orchestrationEnvironment.bridgetLineageCancel, {
+    reportFailure: false,
+  });
   const stopWorkflowCommand = useAtomCommand(orchestrationEnvironment.stopWorkflow);
   const canOperateWorkflow = useAtomValue(
     orchestrationEnvironment.stopWorkflow.permissionAtom(props.environmentId),
@@ -751,10 +759,22 @@ export function ThreadRelationshipsPanel(props: {
   ) => {
     if (stoppingId !== null) return;
     setStoppingId(childThreadId);
-    const result = await interruptTurn({
-      environmentId: props.environmentId,
-      input: { threadId: agent.threadId, subagentId: agent.id },
-    });
+    const child = graph.nodes.get(childThreadId)?.thread;
+    const result =
+      child?.bridgetTaskRef !== undefined
+        ? await cancelNative({
+            environmentId: props.environmentId,
+            input: {
+              projectId: child.projectId,
+              threadId: child.bridgetTaskRef.rootThreadId,
+              taskId: child.bridgetTaskRef.taskId,
+              requestId: randomUUID(),
+            },
+          })
+        : await interruptTurn({
+            environmentId: props.environmentId,
+            input: { threadId: agent.threadId, subagentId: agent.id },
+          });
     setStoppingId(null);
     if (result._tag === "Failure") {
       toastManager.add({ type: "error", title: gt("Could not stop subagent") });
@@ -805,14 +825,16 @@ export function ThreadRelationshipsPanel(props: {
     const failed = rowStatus === "failed" || rowStatus === "error";
     const canStop =
       agent &&
-      (agent.origin === "app_owned" ||
+      (agent.origin === "bridget_native" ||
+        agent.origin === "app_owned" ||
         (agent.origin === "provider_native" &&
           agent.driver === "claudeAgent" &&
           agent.runId != null &&
           agent.nativeTaskRef?.strength === "strong" &&
           agent.nativeTaskRef.nativeId !== null &&
           ["pending", "running", "waiting"].includes(agent.nativeStatus))) &&
-      agent.startedAt &&
+      (agent.origin === "bridget_native" || agent.startedAt !== null) &&
+      node?.thread?.bridgetLineage?.available !== false &&
       ["pending", "running", "waiting"].includes(agent.status);
     const threadTitle = relationshipThreadTitle({
       title:
@@ -871,6 +893,9 @@ export function ThreadRelationshipsPanel(props: {
     );
     const relationshipContent = (
       <>
+        {agent?.origin === "bridget_native" || node?.thread?.bridgetTaskRef !== undefined ? (
+          <BridgetTaskIcon task={node?.thread?.bridgetTask} />
+        ) : null}
         <ThreadRelationshipIcon
           driver={isSubagent && !isParent ? providerDriver : undefined}
           provider={provider}
@@ -882,6 +907,11 @@ export function ThreadRelationshipsPanel(props: {
           <span className="block truncate text-left text-sm font-medium leading-4 text-foreground/85">
             {threadTitle}
           </span>
+          {node?.thread?.bridgetTaskRef !== undefined ? (
+            <span className="block text-left text-xs text-muted-foreground">
+              <BridgetTaskPlacement task={node.thread.bridgetTask} compact />
+            </span>
+          ) : null}
         </span>
         {agent ? null : (
           <ArrowRightIcon className="size-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
@@ -1041,9 +1071,12 @@ export function ThreadRelationshipsPanel(props: {
         <ThreadDetailsSection
           headingId="thread-details-lineage-heading"
           title={
-            runningCount > 0
-              ? gt("Lineage · {runningCount} running", { runningCount })
-              : gt("Lineage", { $context: "thread details section: parent and child agents" })
+            currentThread?.bridgetLineage?.available === false
+              ? // oxlint-disable-next-line t3code/no-untranslated-copy -- Local French Bridget UI copy
+                "Lineage · Bridget indisponible"
+              : runningCount > 0
+                ? gt("Lineage · {runningCount} running", { runningCount })
+                : gt("Lineage", { $context: "thread details section: parent and child agents" })
           }
           // A lone "Previous agents" row names itself; the heading returns for status or actions.
           showHeading={

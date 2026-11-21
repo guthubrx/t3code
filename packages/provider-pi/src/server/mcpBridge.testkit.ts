@@ -3,7 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeVM from "node:vm";
-import { PI_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
+import { PI_DELEGATION_POLICY_COMMAND, PI_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
 
 interface RegisteredTool {
   readonly name: string;
@@ -55,6 +55,8 @@ function activatesOnRegistration(tool: RegisteredTool) {
 export async function loadMcpBridge(
   options: {
     readonly modern?: boolean;
+    readonly hasT3Mcp?: boolean;
+    readonly initialPolicy?: "off" | "blocked";
     readonly result?: unknown;
     readonly toolSearchAvailable?: boolean;
     readonly toolSearchDisabled?: boolean;
@@ -66,6 +68,16 @@ export async function loadMcpBridge(
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
+  const commands = new Map<
+    string,
+    {
+      handler: (
+        args: string,
+        ctx: { ui: { setStatus: (key: string, value: string) => void } },
+      ) => Promise<void>;
+    }
+  >();
+  const receipts: Array<[string, string]> = [];
   const tools: RegisteredTool[] = [];
   const requests: Array<{ readonly method: string; readonly params?: unknown }> = [];
   let activeTools = ["read"];
@@ -102,12 +114,15 @@ export async function loadMcpBridge(
   );
   await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
     process: {
-      env: {
-        T3_MCP_URL: "http://fixture.invalid/mcp",
-        T3_MCP_BEARER_TOKEN: "fixture-token",
-        T3_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
-        T3_PI_RUNTIME_MODE: options.runtimeMode,
-      },
+      env:
+        options.hasT3Mcp === false
+          ? {}
+          : {
+              T3_MCP_URL: "http://fixture.invalid/mcp",
+              T3_MCP_BEARER_TOKEN: "fixture-token",
+              T3_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
+              T3_PI_RUNTIME_MODE: options.runtimeMode,
+            },
     },
     AbortSignal,
     NodeCrypto,
@@ -141,7 +156,15 @@ export async function loadMcpBridge(
     },
     pi: {
       on: (name: string, handler: AgentStartHook) => handlers.set(name, handler),
-      registerCommand: () => {},
+      registerCommand: (
+        name: string,
+        command: {
+          handler: (
+            args: string,
+            ctx: { ui: { setStatus: (key: string, value: string) => void } },
+          ) => Promise<void>;
+        },
+      ) => commands.set(name, command),
       registerTool: (tool: RegisteredTool) => {
         if (options.allowsTool && !options.allowsTool(tool.name)) return;
         const index = tools.findIndex((current) => current.name === tool.name);
@@ -203,7 +226,18 @@ export async function loadMcpBridge(
     );
     return active.map((tool) => tool.name).filter((name) => !hidden.has(name));
   };
+  const setPolicy = (args: string) =>
+    commands.get(PI_DELEGATION_POLICY_COMMAND)!.handler(args, {
+      ui: {
+        setStatus: (key, value) => {
+          receipts.push([key, value]);
+        },
+      },
+    });
+  if (options.initialPolicy !== "blocked") await setPolicy("off 0000000000000001");
   return {
+    setPolicy,
+    receipts,
     handlers,
     tools,
     declaredTools,

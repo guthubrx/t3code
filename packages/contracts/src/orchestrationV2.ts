@@ -1,3 +1,4 @@
+import { BridgetTaskRef, BridgetLineageTask, BridgetLineageSnapshot } from "./bridgetLineage.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import * as DateTime from "effect/DateTime";
@@ -493,6 +494,11 @@ export const OrchestrationV2AppThread = Schema.Struct({
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
   lineage: OrchestrationV2AppThreadLineage,
+  bridgetTaskRef: Schema.optional(BridgetTaskRef),
+  bridgetTask: Schema.optional(BridgetLineageTask),
+  bridgetLineage: Schema.optional(
+    Schema.Struct({ generation: Schema.String, seq: NonNegativeInt, available: Schema.Boolean }),
+  ),
   forkedFrom: Schema.NullOr(
     Schema.Union([
       Schema.Struct({ type: Schema.Literal("run"), threadId: ThreadId, runId: RunId }),
@@ -586,6 +592,12 @@ export const isDelegatedAppThread = (
 ): boolean =>
   // MCP-launched threads store `delegatedFrom: null` at runtime, so check both absent shapes.
   thread.lineage.relationshipToParent === "subagent" || thread.delegatedFrom != null;
+
+export function isBridgetSubagentThread(thread: {
+  readonly bridgetTaskRef?: BridgetTaskRef;
+}): boolean {
+  return thread.bridgetTaskRef !== undefined;
+}
 
 /** Provider-native children cannot receive messages; T3 delegate_task children can. */
 export function isProviderNativeSubagentThread(
@@ -1005,7 +1017,7 @@ export const OrchestrationV2Subagent = Schema.Struct({
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
   parentNodeId: NodeId,
-  origin: Schema.Literals(["provider_native", "app_owned"]),
+  origin: Schema.Literals(["provider_native", "app_owned", "bridget_native"]),
   createdBy: OrchestrationV2Actor,
   driver: ProviderDriverKind,
   providerInstanceId: ProviderInstanceId,
@@ -2046,7 +2058,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("subagent"),
     subagentId: NodeId,
-    origin: Schema.Literals(["provider_native", "app_owned"]),
+    origin: Schema.Literals(["provider_native", "app_owned", "bridget_native"]),
     driver: ProviderDriverKind,
     providerInstanceId: ProviderInstanceId,
     childThreadId: Schema.NullOr(ThreadId),
@@ -2352,6 +2364,11 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   /** Issues linked to this thread; optional so pre-linking servers still decode. */
   issues: Schema.optional(Schema.Array(ThreadIssueLink)),
   lineage: OrchestrationV2AppThreadLineage,
+  bridgetTaskRef: Schema.optional(BridgetTaskRef),
+  bridgetTask: Schema.optional(BridgetLineageTask),
+  bridgetLineage: Schema.optional(
+    Schema.Struct({ generation: Schema.String, seq: NonNegativeInt, available: Schema.Boolean }),
+  ),
   forkedFrom: Schema.NullOr(OrchestrationV2AppThread.fields.forkedFrom),
   activeProviderThreadId: Schema.NullOr(ProviderThreadId),
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
@@ -2936,7 +2953,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("subagent"),
     subagentId: NodeId,
-    origin: Schema.Literals(["provider_native", "app_owned"]),
+    origin: Schema.Literals(["provider_native", "app_owned", "bridget_native"]),
     driver: ProviderDriverKind,
     providerInstanceId: ProviderInstanceId,
     childThreadId: Schema.NullOr(ThreadId),
@@ -3807,6 +3824,22 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
   }),
+  Schema.Struct({
+    type: Schema.Literal("bridget.lineage.sync"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    snapshot: BridgetLineageSnapshot,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("bridget.lineage.unavailable"),
+    commandId: CommandId,
+    threadId: ThreadId,
+  }),
+  /**
+   * Records what a pull request watch saw, and wakes the agent in the same transaction when
+   * `wake` is set. Rejected once the watch started at `startedAt` has ended, and a wake is
+   * rejected on a settled or archived thread, so a read that raced either changes nothing.
+   */
   Schema.Struct({
     type: Schema.Literal("thread.pull-request-watch.sync"),
     commandId: CommandId,

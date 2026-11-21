@@ -194,6 +194,8 @@ import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as ServerSettings from "./serverSettings.ts";
+import * as BridgetReader from "./bridget/BridgetReader.ts";
+import * as BridgetLineage from "./bridget/BridgetLineage.ts";
 import { invalidateSettingsSecrets } from "./sourceControl/sourceControlHostSecrets.ts";
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
@@ -1563,6 +1565,8 @@ export const layerWsRpc = (
       const storageCleanup = yield* StorageCleanup.StorageCleanup;
       const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
       const serverSettings = yield* ServerSettings.ServerSettingsService;
+      const bridgetReader = yield* BridgetReader.BridgetReader;
+      const bridgetLineage = yield* BridgetLineage.BridgetLineage;
       const secretResolver = yield* SecretResolver.SecretResolver;
       const peerLinks = yield* PeerLinks.PeerLinks;
       const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
@@ -2002,6 +2006,13 @@ export const layerWsRpc = (
         [WS_METHODS.issueTrackersList]: () => issueTrackers.list,
         [WS_METHODS.issueTrackersConnect]: (input) => issueTrackers.connect(input),
         [WS_METHODS.issueTrackersBindProject]: (input) => issueTrackers.bindProject(input),
+        [WS_METHODS.bridgetRead]: (input) => bridgetReader.read(input),
+        [WS_METHODS.bridgetWatch]: (input) => bridgetReader.watch(input),
+        [WS_METHODS.bridgetLineageRead]: (input) => bridgetLineage.read(input),
+        [WS_METHODS.bridgetLineageWatch]: (input) => bridgetLineage.watch(input),
+        [WS_METHODS.bridgetLineageJournal]: (input) => bridgetLineage.journal(input),
+        [WS_METHODS.bridgetLineageCancel]: (input) => bridgetLineage.cancel(input),
+        [WS_METHODS.bridgetLineageCompose]: (input) => bridgetLineage.compose(input),
         [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
           Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": command.commandId,
@@ -3688,6 +3699,8 @@ export const layer = Layer.unwrap(
     const issues = yield* IssueService.IssueService;
     const threadIssues = yield* ThreadIssueService.ThreadIssueService;
     const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
+    const bridgetReader = yield* BridgetReader.BridgetReader;
+    const bridgetLineage = yield* BridgetLineage.BridgetLineage;
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
@@ -3784,6 +3797,8 @@ export const layer = Layer.unwrap(
               Layer.provide(
                 Layer.succeed(IssueTrackerConnections.IssueTrackerConnections, issueTrackers),
               ),
+              Layer.provide(Layer.succeed(BridgetReader.BridgetReader, bridgetReader)),
+              Layer.provide(Layer.succeed(BridgetLineage.BridgetLineage, bridgetLineage)),
               Layer.provide(OtlpEndpointCheck.layer),
               Layer.provide(
                 Layer.succeed(

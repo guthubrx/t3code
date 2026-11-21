@@ -1,12 +1,14 @@
+import bridgetLogoUrl from "../../assets/bridget-logo.svg";
+import { projectBridgetReply } from "./MessagesTimeline.logic";
 import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/markdownPipeline";
 import { MessageId, type RunId, type TurnItemId } from "@t3tools/contracts";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
 import { agentWorkingDirectories } from "@t3tools/client-runtime/workspace-basename-lookup";
 import { T, useGT, useMessages } from "gt-react";
-import { memo, use, useState } from "react";
+import { memo, use, useId, useState } from "react";
 import { type ChatMessage, type TurnDiffSummary } from "../../types";
 import ChatMarkdown from "../ChatMarkdown";
-import { GitForkIcon, ReplyIcon } from "lucide-react";
+import { ChevronRightIcon, GitForkIcon, ReplyIcon } from "lucide-react";
 import { captureAssistantMessageOpening } from "~/lib/assistantTextSelection";
 import { responseContextRecord } from "~/lib/composerContextRecords";
 import { Button } from "../ui/button";
@@ -61,32 +63,11 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
       <div className="relative min-w-0 px-1 py-0.5">
         <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
         <div data-thread-find-text="true">
-          <AssistantCitationSource
-            messageId={row.message.id}
-            {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
-            itemKey={row.id}
-            request={ctx.citationRequest}
-            listRef={ctx.listRef}
-          >
-            <ChatMarkdown
-              text={messageText}
-              renderInsights
-              cwd={ctx.markdownCwd}
-              agentDirectories={() =>
-                ctx.threadRef && row.projectedItem
-                  ? agentWorkingDirectories(readThreadTurnItems(ctx.threadRef), row.projectedItem)
-                  : []
-              }
-              threadRef={ctx.threadRef ?? undefined}
-              isStreaming={Boolean(row.message.streaming)}
-              lineBreaks={shouldPreserveAssistantLineBreaks(messageText)}
-              skills={ctx.skills}
-              headingLevelOffset={MESSAGE_HEADING_LEVEL}
-              onUseArtifactTemplate={ctx.onUseArtifactTemplate}
-              onRunShellCommand={ctx.onRunShellCommand}
-              onImageExpand={ctx.onImageExpand}
-            />
-          </AssistantCitationSource>
+          <AssistantTimelineBody
+            key={`${ctx.routeThreadKey}:${row.message.id}`}
+            row={row}
+            text={messageText}
+          />
         </div>
         {ctx.onOpenTurnDiff ? (
           <AssistantChangedFilesSection
@@ -147,6 +128,110 @@ export function SentMessageTimelineRow({
         />
       </AssistantCitationSource>
     </div>
+  );
+}
+
+function AssistantTimelineBody({
+  row,
+  text,
+}: {
+  row: Extract<TimelineRow, { kind: "message" }>;
+  text: string;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const contentId = useId();
+  const [disclosure, setDisclosure] = useState({ text, expanded: false });
+  const expanded = disclosure.text === text && disclosure.expanded;
+  if (!row.message.streaming && disclosure.text !== text) setDisclosure({ text, expanded: false });
+  const reply = (() =>
+    row.message.streaming || ctx.citationMessageId === row.message.id
+      ? null
+      : projectBridgetReply(text))();
+  const label = reply ? ctx.bridgetReplyLabels.get(row.message.id) : undefined;
+  const recipient = label ?? `${reply?.recipient.slice(0, 8)}…`;
+  const markdown = {
+    renderInsights: true,
+    cwd: ctx.markdownCwd,
+    agentDirectories: () =>
+      ctx.threadRef && row.projectedItem
+        ? agentWorkingDirectories(readThreadTurnItems(ctx.threadRef), row.projectedItem)
+        : [],
+    threadRef: ctx.threadRef ?? undefined,
+    isStreaming: Boolean(row.message.streaming),
+    skills: ctx.skills,
+    headingLevelOffset: MESSAGE_HEADING_LEVEL,
+    onUseArtifactTemplate: ctx.onUseArtifactTemplate,
+    onRunShellCommand: ctx.onRunShellCommand,
+    onImageExpand: ctx.onImageExpand,
+  };
+  return (
+    <>
+      {/* oxlint-disable t3code/no-untranslated-copy -- Local French Bridget UI copy */}
+      {reply && (
+        <button
+          type="button"
+          data-bridget-reply-toggle="true"
+          data-scroll-anchor-ignore
+          aria-expanded={expanded}
+          aria-controls={contentId}
+          aria-label={`Bridget · Pour ${label ? `${label} (${reply.recipient})` : reply.recipient} · Entre agents`}
+          className="flex min-h-8 max-w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-0.5 py-1 text-left text-sm text-secondary-label focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset"
+          onClick={() => {
+            // A reply is not tool output: preserve toggle focus, not composer restoration.
+            ctx.onToggleWorkEntry(row.id, false);
+            setDisclosure({ text, expanded: !expanded });
+          }}
+        >
+          <img src={bridgetLogoUrl} alt="" className="size-5 shrink-0" />
+          <span className="min-w-0 truncate">→ {recipient}</span>
+          <span className="shrink-0 text-2xs">Entre agents</span>
+          <ChevronRightIcon
+            aria-hidden
+            className={cn("size-3.5 shrink-0", expanded && "rotate-90")}
+          />
+        </button>
+      )}
+      {/* oxlint-enable t3code/no-untranslated-copy */}
+      <AssistantCitationSource
+        messageId={row.message.id}
+        {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
+        itemKey={row.id}
+        request={ctx.citationRequest}
+        listRef={ctx.listRef}
+      >
+        {reply ? (
+          <>
+            {/* CSS-only hiding keeps the citation text stream stable for a visible user note. */}
+            <div
+              id={contentId}
+              hidden={reply.userText === null ? !expanded : undefined}
+              className={reply.userText !== null && !expanded ? "hidden" : undefined}
+            >
+              {(expanded || reply.userText !== null) && (
+                <ChatMarkdown
+                  {...markdown}
+                  text={reply.agentText}
+                  lineBreaks={shouldPreserveAssistantLineBreaks(reply.agentText)}
+                />
+              )}
+            </div>
+            {reply.userText !== null && (
+              <ChatMarkdown
+                {...markdown}
+                text={reply.userText}
+                lineBreaks={shouldPreserveAssistantLineBreaks(reply.userText)}
+              />
+            )}
+          </>
+        ) : (
+          <ChatMarkdown
+            {...markdown}
+            text={text}
+            lineBreaks={shouldPreserveAssistantLineBreaks(text)}
+          />
+        )}
+      </AssistantCitationSource>
+    </>
   );
 }
 

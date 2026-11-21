@@ -1,3 +1,4 @@
+import * as BridgetTestSessions from "../../bridget/BridgetSessions.testkit.ts";
 // @effect-diagnostics nodeBuiltinImport:off -- workflow fixtures use files and the fake Claude CLI uses Node streams
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
@@ -11,6 +12,7 @@ import type {
   ElicitationRequest,
   ElicitationResult,
   Query as ClaudeQuery,
+  McpServerStatus,
   SDKMessage,
   SDKResultMessage,
   SDKUserMessage,
@@ -346,7 +348,356 @@ describe("ClaudeAdapterV2 native resume history", () => {
   });
 });
 
+describe("SPEC169 R2 Claude actual MCP preparation", () => {
+  type Preparation = "mounted" | "disabled" | "explicit_config" | "user_server" | "sdk_error";
+  const makeHarness = Effect.fnUntraced(function* (
+    preparations: ReadonlyArray<Preparation>,
+    gateIndex?: number,
+  ) {
+    const fs = yield* FileSystem.FileSystem;
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "c169-" });
+    const threadId = ThreadId.make("claude169-preparation");
+    const credential: McpProviderSession.McpProviderSessionConfig = {
+      environmentId: EnvironmentId.make("environment-private169"),
+      threadId,
+      providerSessionId: "provider-private169",
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      endpoint: "http://127.0.0.1:43123/mcp",
+      authorizationHeader: "Bearer private-fixture169",
+      browserToolsAvailable: false,
+      t3codeHome: home,
+    };
+    McpProviderSession.setMcpProviderSession(credential);
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => McpProviderSession.clearMcpProviderSession(threadId)),
+    );
+    const gate = Promise.withResolvers<void>();
+    const returnStarted = Promise.withResolvers<void>();
+    const candidates: Array<{
+      options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions;
+      prompts: Array<SDKUserMessage>;
+      received: ReturnType<typeof Promise.withResolvers<void>>;
+      returnStarted: boolean;
+      returned: boolean;
+    }> = [];
+    const sdkQuery: NonNullable<Parameters<typeof ClaudeAdapterV2.makeQueryRunnerLayer>[0]> = ({
+      prompt,
+      options,
+    }) => {
+      assert.isNotString(prompt);
+      const index = candidates.length;
+      const preparation = preparations[index];
+      assert.isDefined(preparation, "no third candidate may be created");
+      const candidate = {
+        options: options as ClaudeAdapterV2.ClaudeAgentSdkQueryOptions,
+        prompts: [] as Array<SDKUserMessage>,
+        received: Promise.withResolvers<void>(),
+        returnStarted: false,
+        returned: false,
+      };
+      candidates.push(candidate);
+      // Consume the actual runner queue. A retired reader must never steal the final prompt.
+      void (async () => {
+        if (typeof prompt === "string") return;
+        for await (const message of prompt) {
+          candidate.prompts.push(message);
+          candidate.received.resolve();
+        }
+      })();
+      let statuses: McpServerStatus[] =
+        preparation === "disabled"
+          ? [{ name: "bridget", status: "disabled" }]
+          : preparation === "user_server"
+            ? [
+                {
+                  name: "bridget",
+                  status: "connected",
+                  config: { type: "http", url: "http://foreign.invalid/mcp" },
+                },
+              ]
+            : [];
+      return {
+        initializationResult: async () => ({}),
+        mcpServerStatus: async () => {
+          if (preparation === "sdk_error") throw new Error("private SDK preparation failure");
+          return statuses;
+        },
+        setMcpServers: async () => {
+          statuses = [
+            {
+              name: "bridget",
+              status: "connected",
+              source: "dynamic",
+              tools: [
+                { name: "bridget_thread" },
+                { name: "bridget_capabilities" },
+                { name: "bridget_task_status" },
+              ],
+            },
+          ];
+          return { added: ["bridget"], removed: [], errors: {} };
+        },
+        applyFlagSettings: async () => {},
+        return: async () => {
+          candidate.returnStarted = true;
+          if (index === gateIndex) {
+            returnStarted.resolve();
+            await gate.promise;
+          }
+          candidate.returned = true;
+          return { done: true, value: undefined };
+        },
+        close: () => {},
+      } as unknown as ClaudeQuery;
+    };
+    const runner = yield* ClaudeAdapterV2.ClaudeAgentSdkQueryRunner.pipe(
+      Effect.provide(
+        ClaudeAdapterV2.makeQueryRunnerLayer(sdkQuery).pipe(
+          Layer.provide(
+            Layer.succeed(
+              ProviderEventLoggers.ProviderEventLoggers,
+              ProviderEventLoggers.NoOpProviderEventLoggers,
+            ),
+          ),
+        ),
+      ),
+    );
+    const input = (resume: boolean): ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput => ({
+      threadId,
+      providerSessionId: ProviderSessionId.make("provider-private169"),
+      bridgetCredential: credential,
+      bridgetDelegationPreference: "prefer",
+      options: ClaudeAdapterV2.makeClaudeQueryOptions({
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        nativeThreadId: "native-private169",
+        resume,
+        ...(resume ? { resumeSessionAt: "native-head169" } : {}),
+        cwd: home,
+        environment: {
+          HOME: home,
+          T3CODE_BRIDGET_EXECUTABLE: "/usr/bin/true",
+          PATH: "/usr/bin:/bin",
+        },
+        mcpServers: { "t3-code": { type: "http", url: "http://fixture.invalid/mcp" } },
+        bridgetDelegationPreference: "prefer",
+        hasBridgetMcp: false,
+        appendSystemPromptFileText: "Keep file guidance",
+        settings: {
+          ...DEFAULT_CLAUDE_SETTINGS,
+          launchArgs:
+            '--append-system-prompt "Keep launch guidance" --append-system-prompt-file /private/guidance169' +
+            (preparations[0] === "explicit_config" ? " --mcp-config /private/config169" : ""),
+        },
+      }),
+    });
+    return { runner, input, candidates, gate, returnStarted };
+  });
+  const withNode = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.provide(
+        Layer.mergeAll(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer), PortScanner.layerTest),
+      ),
+    );
+  it.effect("attests built-in device instructions while refusing other hooks", () =>
+    Effect.scoped(
+      withNode(
+        Effect.gen(function* () {
+          const harness = yield* makeHarness(["mounted", "mounted", "mounted"]);
+          const input = harness.input(false);
+          const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            nativeThreadId: "native-private169",
+            resume: false,
+            cwd: input.options.cwd ?? null,
+            ...(input.options.env === undefined ? {} : { environment: input.options.env }),
+            permissionMode: "bypassPermissions",
+            canUseTool: vi.fn(),
+            ...(input.options.mcpServers === undefined
+              ? {}
+              : { mcpServers: input.options.mcpServers }),
+            deviceToolsAvailable: true,
+          });
+          assert.isDefined(options.hooks?.SubagentStart);
+          const session = yield* harness.runner.open({ ...input, options });
+          const permissions = session.bridgetPermissionInputs;
+          assert.isDefined(permissions);
+          if (permissions === undefined) return;
+          assert.equal(yield* Effect.promise(permissions.verify), true);
+          const changed = yield* harness.runner.open({
+            ...input,
+            options: { ...options, hooks: { SubagentStart: [{ hooks: [vi.fn()] }] } },
+          });
+          assert.isUndefined(changed.bridgetPermissionInputs);
+          const mixed = yield* harness.runner.open({
+            ...input,
+            options: {
+              ...options,
+              hooks: { ...options.hooks, PreToolUse: [{ hooks: [vi.fn()] }] },
+            },
+          });
+          assert.isUndefined(mixed.bridgetPermissionInputs);
+          const matcher = options.hooks?.SubagentStart?.[0];
+          assert.isDefined(matcher);
+          if (matcher === undefined) return;
+          matcher.hooks.push(vi.fn());
+          assert.equal(yield* Effect.promise(permissions.verify), false);
+        }),
+      ),
+    ),
+  );
+
+  it.effect.each([
+    ["mounted", false],
+    ["mounted", true],
+    ["disabled", false],
+    ["disabled", true],
+    ["explicit_config", false],
+    ["explicit_config", true],
+    ["user_server", false],
+    ["user_server", true],
+  ] as const)("uses the actual %s preparation before offer (resume %s)", ([preparation, resume]) =>
+    Effect.scoped(
+      withNode(
+        Effect.gen(function* () {
+          const harness = yield* makeHarness([preparation, preparation]);
+          const session = yield* harness.runner.open(harness.input(resume));
+          assert.equal(session.bridgetMcpMounted, preparation === "mounted");
+          assert.lengthOf(harness.candidates, preparation === "mounted" ? 1 : 2);
+          const final = harness.candidates.at(-1)!;
+          const finalPrompt = final.options.systemPrompt as { append: string; snapshot: boolean };
+          assert.include(
+            finalPrompt.append,
+            preparation === "mounted" ? "preference: prefer" : "preference: blocked",
+          );
+          assert.isFalse(finalPrompt.snapshot);
+          assert.include(finalPrompt.append, "Keep launch guidance");
+          assert.include(finalPrompt.append, "Keep file guidance");
+          for (const candidate of harness.candidates) {
+            assert.lengthOf(candidate.prompts, 0);
+            if (resume) {
+              assert.equal(candidate.options.resume, "native-private169");
+              assert.equal(candidate.options.resumeSessionAt, "native-head169");
+              assert.isUndefined(candidate.options.sessionId);
+            } else {
+              assert.equal(candidate.options.sessionId, "native-private169");
+              assert.isUndefined(candidate.options.resume);
+              assert.isUndefined(candidate.options.resumeSessionAt);
+            }
+          }
+          if (harness.candidates.length === 2) assert.isTrue(harness.candidates[0]!.returned);
+          const message: SDKUserMessage = {
+            type: "user",
+            message: { role: "user", content: "Continue main work" },
+            parent_tool_use_id: null,
+            session_id: "native-private169",
+          };
+          yield* session.offer(message);
+          yield* Effect.promise(() => final.received.promise);
+          assert.deepEqual(final.prompts, [message]);
+          for (const retired of harness.candidates.slice(0, -1))
+            assert.lengthOf(retired.prompts, 0);
+          yield* session.close;
+        }),
+      ),
+    ),
+  );
+  it.effect("awaits the physical first Query.return before opening a blocked replacement", () =>
+    Effect.scoped(
+      withNode(
+        Effect.gen(function* () {
+          const harness = yield* makeHarness(["disabled", "disabled"], 0);
+          const opening = yield* harness.runner.open(harness.input(false)).pipe(Effect.forkChild);
+          yield* Effect.promise(() => harness.returnStarted.promise).pipe(
+            Effect.raceFirst(
+              Fiber.join(opening).pipe(
+                Effect.andThen(Effect.die("SDK open ended before reaching the cleanup gate")),
+              ),
+            ),
+          );
+          assert.lengthOf(harness.candidates, 1);
+          assert.isFalse(harness.candidates[0]!.returned);
+          harness.gate.resolve();
+          const session = yield* Fiber.join(opening);
+          assert.lengthOf(harness.candidates, 2);
+          assert.isTrue(harness.candidates[0]!.returned);
+          yield* session.close;
+        }),
+      ),
+    ),
+  );
+  it.effect("awaits second-candidate cleanup before propagating a preparation exception", () =>
+    Effect.scoped(
+      withNode(
+        Effect.gen(function* () {
+          const harness = yield* makeHarness(["disabled", "sdk_error"], 1);
+          const opening = yield* harness.runner
+            .open(harness.input(false))
+            .pipe(Effect.exit, Effect.forkChild);
+          yield* Effect.promise(() => harness.returnStarted.promise).pipe(
+            Effect.raceFirst(
+              Fiber.join(opening).pipe(
+                Effect.andThen(Effect.die("SDK open ended before reaching the cleanup gate")),
+              ),
+            ),
+          );
+          assert.lengthOf(harness.candidates, 2);
+          assert.isFalse(harness.candidates[1]!.returned);
+          harness.gate.resolve();
+          const exit = yield* Fiber.join(opening);
+          assert.isTrue(Exit.isFailure(exit));
+          assert.isTrue(
+            harness.candidates.every(
+              (candidate) => candidate.returned && candidate.prompts.length === 0,
+            ),
+          );
+        }),
+      ),
+    ),
+  );
+  it.effect(
+    "closes both candidates and refuses before offer if their actual mount facts diverge",
+    () =>
+      Effect.scoped(
+        withNode(
+          Effect.gen(function* () {
+            const harness = yield* makeHarness(["disabled", "mounted"]);
+            const exit = yield* harness.runner.open(harness.input(true)).pipe(Effect.exit);
+            assert.isTrue(Exit.isFailure(exit));
+            if (Exit.isFailure(exit))
+              assert.include(Cause.pretty(exit.cause), "ClaudeBridgetMcpPreparationChangedError");
+            assert.lengthOf(harness.candidates, 2);
+            assert.isTrue(
+              harness.candidates.every(
+                (candidate) => candidate.returned && candidate.prompts.length === 0,
+              ),
+            );
+          }),
+        ),
+      ),
+  );
+});
+
 describe("ClaudeAdapterV2 runtime query policy", () => {
+  it.each([false, true])(
+    "SPEC169 renders the factual Bridget mount into SDK append: %s",
+    (hasBridgetMcp) => {
+      const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        nativeThreadId: "policy169-mounted",
+        resume: true,
+        cwd: "/workspace",
+        mcpServers: { "t3-code": { type: "http", url: "http://fixture.invalid/mcp" } },
+        bridgetDelegationPreference: "prefer",
+        hasBridgetMcp,
+      });
+      const system = options.systemPrompt as { append: string; snapshot: boolean };
+      assert.isFalse(system.snapshot);
+      assert.include(system.append, hasBridgetMcp ? "preference: prefer" : "preference: blocked");
+      if (hasBridgetMcp) assert.include(system.append, "bridget_auto_delegate");
+      assert.notInclude(system.append, "Prefer native subagent tools");
+      assert.notInclude(system.append, "For every T3 delegated review round");
+    },
+  );
   it.each([
     "-- --thinking-display omitted",
     "--thinking-display summarized -- --thinking-display omitted",
@@ -838,6 +1189,20 @@ describe("ClaudeAdapterV2 SDK warnings", () => {
 });
 
 describe("ClaudeAdapterV2 native protocol logging", () => {
+  it("classifies native Bridget reads separately while mutations keep command approval", () => {
+    for (const name of ["bridget_capabilities", "bridget_task_status"]) {
+      assert.equal(
+        ClaudeAdapterV2.classifyClaudeNativeTool(`mcp__bridget__${name}`).requestKind,
+        "file-read",
+      );
+    }
+    for (const name of ["bridget_delegate", "bridget_task_cancel"]) {
+      assert.equal(
+        ClaudeAdapterV2.classifyClaudeNativeTool(`mcp__bridget__${name}`).requestKind,
+        "command",
+      );
+    }
+  });
   it("injects thread-scoped MCP configuration without logging the credential", () => {
     const threadId = ThreadId.make("thread-claude-mcp");
     const mcpSession = {
@@ -1269,8 +1634,8 @@ describe("ClaudeAdapterV2 Auto-accept edits", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -1401,8 +1766,8 @@ describe("ClaudeAdapterV2 Auto-accept edits", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -1512,8 +1877,8 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -1544,8 +1909,8 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -1575,8 +1940,8 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -1617,8 +1982,8 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -1684,8 +2049,8 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -1783,8 +2148,8 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -1981,9 +2346,9 @@ describe("ClaudeAdapterV2 executable path", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
+          BridgetTestSessions.layer,
           ProviderInstallationGate.layer,
-          NodeServices.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -2086,8 +2451,8 @@ describe("ClaudeAdapterV2 resumeThread", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -2375,8 +2740,8 @@ describe("ClaudeAdapterV2 resume compaction", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -2981,8 +3346,8 @@ describe("ClaudeAdapterV2 attachments", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -3223,8 +3588,8 @@ describe("ClaudeAdapterV2 native fork", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -3502,8 +3867,8 @@ describe("ClaudeAdapterV2 native session identity", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -4057,6 +4422,138 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     });
   const makeWakeHarness = makeWakeHarnessWithOptions();
 
+  it.effect(
+    "SPEC169 refreshes the real Claude query options after ON and OFF without compaction",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({ freshQueueOnReopen: true });
+          let previous: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
+          for (const [ordinal, preference] of [
+            [1, "off"],
+            [2, "prefer"],
+            [3, "prefer"],
+            [4, "off"],
+          ] as const) {
+            const turn = makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt169-" + ordinal),
+              text: "Continue",
+              attachments: [],
+              providerTurnOrdinal: ordinal,
+            });
+            yield* harness.runtime.startTurn({ ...turn, bridgetDelegationPreference: preference });
+            const options = harness.getOpenedOptions()!;
+            if (ordinal === 3) assert.strictEqual(options, previous);
+            else assert.notStrictEqual(options, previous);
+            assert.isTrue(
+              typeof options.systemPrompt === "object" && !Array.isArray(options.systemPrompt),
+            );
+            const system = options.systemPrompt as { append: string; snapshot: boolean };
+            assert.isFalse(system.snapshot);
+            if (preference === "prefer") assert.include(system.append, "preference: blocked");
+            else assert.notInclude(system.append, "preference: blocked");
+            previous = options;
+            yield* Queue.offer(
+              harness.processQueues.at(-1)!,
+              makeResultFrame({
+                uuid: `00000000-0000-4000-8000-${String(ordinal).padStart(12, "0")}`,
+                result: "Main work completed.",
+              }),
+            );
+            yield* Queue.take(harness.terminalReceipts);
+          }
+          assert.lengthOf(harness.offeredMessages, 4);
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
+              BridgetTestSessions.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+      ),
+  );
+
+  it.effect("SPEC169 refuses a policy toggle while preserving Claude background work", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({ freshQueueOnReopen: true });
+        const turn = makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt169-background"),
+          text: "Continue",
+          attachments: [],
+        });
+        yield* harness.runtime.startTurn({ ...turn, bridgetDelegationPreference: "off" });
+        const options = harness.getOpenedOptions();
+        yield* harness.offerAndWait(wakeTaskStarted);
+        yield* harness.offerAndWait(turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+        const refused = yield* harness.runtime
+          .startTurn({
+            ...turn,
+            bridgetDelegationPreference: "prefer",
+            attemptId: RunAttemptId.make("attempt169-refused"),
+            providerTurnOrdinal: 2,
+          })
+          .pipe(Effect.result);
+        assert.equal(refused._tag, "Failure");
+        if (refused._tag === "Failure")
+          assert.instanceOf(
+            refused.failure.cause,
+            ClaudeAdapterV2.ClaudeBackgroundWorkBlocksQueryReplacementError,
+          );
+        assert.strictEqual(harness.getOpenedOptions(), options);
+        assert.lengthOf(harness.offeredMessages, 1);
+        assert.isTrue(yield* harness.hasPendingBackgroundWork);
+        // Finish the original background work through its native continuation.
+        yield* harness.offerAndWait(wakeNotification);
+        yield* harness.offerAndWait(wakeTurnInit);
+        yield* harness.runtime.startTurn({
+          ...turn,
+          bridgetDelegationPreference: "off",
+          attemptId: RunAttemptId.make("attempt169-background-finish"),
+          providerTurnOrdinal: 2,
+          message: { ...turn.message, createdBy: "agent", creationSource: "provider" },
+        });
+        yield* harness.offerAndWait(wakeAssistant);
+        yield* harness.offerAndWait(wakeResult);
+        yield* Queue.take(harness.terminalReceipts);
+        assert.isFalse(yield* harness.hasPendingBackgroundWork);
+        yield* harness.runtime.startTurn({
+          ...turn,
+          bridgetDelegationPreference: "prefer",
+          attemptId: RunAttemptId.make("attempt169-after-background"),
+          providerTurnOrdinal: 3,
+        });
+        const updated = harness.getOpenedOptions()!;
+        assert.notStrictEqual(updated, options);
+        const system = updated.systemPrompt as { append: string; snapshot: boolean };
+        assert.include(system.append, "preference: blocked");
+        assert.isFalse(system.snapshot);
+        assert.lengthOf(harness.offeredMessages, 2);
+        yield* harness.offerAndWait(turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
+            BridgetTestSessions.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    ),
+  );
+
   describe("ClaudeAdapterV2 session title sync", () => {
     type TitleSyncHarness = Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
     const startTurn = Effect.fnUntraced(function* (
@@ -4112,8 +4609,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -4156,8 +4653,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -4178,8 +4675,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -4217,8 +4714,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Effect.provide(
             Layer.mergeAll(
               IdAllocator.layer,
-              McpProviderSessions.layer,
-              NodeServices.layer,
+              BridgetTestSessions.layer,
+              Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
               NodeCrypto.layer,
             ),
           ),
@@ -4257,8 +4754,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -4318,8 +4815,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Effect.provide(
             Layer.mergeAll(
               IdAllocator.layer,
-              McpProviderSessions.layer,
-              NodeServices.layer,
+              BridgetTestSessions.layer,
+              Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
               NodeCrypto.layer,
             ),
           ),
@@ -4385,8 +4882,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -4459,8 +4956,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -4517,8 +5014,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -4692,8 +5189,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -4928,8 +5425,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -5026,8 +5523,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -5102,8 +5599,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -5395,8 +5892,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -5449,8 +5946,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Effect.provide(
             Layer.mergeAll(
               IdAllocator.layer,
-              McpProviderSessions.layer,
-              NodeServices.layer,
+              BridgetTestSessions.layer,
+              Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
               NodeCrypto.layer,
             ),
           ),
@@ -5540,8 +6037,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Effect.provide(
             Layer.mergeAll(
               IdAllocator.layer,
-              McpProviderSessions.layer,
-              NodeServices.layer,
+              BridgetTestSessions.layer,
+              Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
               NodeCrypto.layer,
             ),
           ),
@@ -5658,8 +6155,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -5765,8 +6262,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Effect.provide(
             Layer.mergeAll(
               IdAllocator.layer,
-              McpProviderSessions.layer,
-              NodeServices.layer,
+              BridgetTestSessions.layer,
+              Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
               NodeCrypto.layer,
             ),
           ),
@@ -5787,8 +6284,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -5847,8 +6344,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Effect.provide(
             Layer.mergeAll(
               IdAllocator.layer,
-              McpProviderSessions.layer,
-              NodeServices.layer,
+              BridgetTestSessions.layer,
+              Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
               NodeCrypto.layer,
             ),
           ),
@@ -5881,8 +6378,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -5963,8 +6460,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -6125,8 +6622,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -6273,8 +6770,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -6385,8 +6882,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -6456,8 +6953,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -6522,8 +7019,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -6571,8 +7068,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -6704,8 +7201,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -6888,8 +7385,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -6948,8 +7445,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -7138,8 +7635,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -7188,8 +7685,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -7227,8 +7724,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -7251,8 +7748,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -7279,8 +7776,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -7342,8 +7839,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -7444,8 +7941,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -7543,8 +8040,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -7611,8 +8108,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -7677,8 +8174,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -7801,8 +8298,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -7812,8 +8309,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
   describe("MCP elicitations", () => {
     const testLayer = Layer.mergeAll(
       IdAllocator.layer,
-      McpProviderSessions.layer,
-      NodeServices.layer,
+      BridgetTestSessions.layer,
+      Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
       NodeCrypto.layer,
     );
     const approvalOnly: ElicitationRequest = {
@@ -8107,8 +8604,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -8160,8 +8657,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -8217,8 +8714,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -8278,8 +8775,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -8406,8 +8903,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -8494,8 +8991,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -8574,8 +9071,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -8640,8 +9137,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -8779,8 +9276,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -8853,8 +9350,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -8913,8 +9410,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9059,8 +9556,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9114,8 +9611,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9162,8 +9659,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9276,8 +9773,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9342,8 +9839,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -9416,8 +9913,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9484,8 +9981,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9666,8 +10163,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9833,8 +10330,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9902,8 +10399,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9986,8 +10483,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -10105,8 +10602,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -10177,8 +10674,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -10250,8 +10747,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -10351,8 +10848,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -10412,8 +10909,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -10507,8 +11004,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -10589,8 +11086,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -10797,8 +11294,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -10884,8 +11381,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -10967,8 +11464,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -11030,10 +11527,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
-          NodeServices.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
           IdAllocator.layer,
-          McpProviderSessions.layer,
+          BridgetTestSessions.layer,
         ),
       ),
     ),
@@ -11107,10 +11604,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
-          NodeServices.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
           IdAllocator.layer,
-          McpProviderSessions.layer,
+          BridgetTestSessions.layer,
         ),
       ),
     ),
@@ -11212,10 +11709,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.scoped,
         Effect.provide(
           Layer.mergeAll(
-            NodeServices.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
             IdAllocator.layer,
-            McpProviderSessions.layer,
+            BridgetTestSessions.layer,
           ),
         ),
       ),
@@ -11445,8 +11942,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -11558,8 +12055,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -11646,10 +12143,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
-          NodeServices.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
           IdAllocator.layer,
-          McpProviderSessions.layer,
+          BridgetTestSessions.layer,
         ),
       ),
     ),
@@ -11740,10 +12237,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
-          NodeServices.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
           IdAllocator.layer,
-          McpProviderSessions.layer,
+          BridgetTestSessions.layer,
         ),
       ),
     ),
@@ -11811,8 +12308,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12054,8 +12551,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -12331,8 +12828,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12367,8 +12864,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -12427,8 +12924,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12458,8 +12955,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12505,8 +13002,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -12557,8 +13054,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -12592,8 +13089,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -12613,8 +13110,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -12709,8 +13206,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -12829,8 +13326,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12873,8 +13370,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -12928,8 +13425,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12996,8 +13493,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -13233,8 +13730,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -13361,8 +13858,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -13539,8 +14036,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -13739,8 +14236,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -13879,8 +14376,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -13918,8 +14415,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -13997,8 +14494,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -14080,8 +14577,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -14109,8 +14606,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -14164,8 +14661,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -14200,8 +14697,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -14235,8 +14732,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -14280,8 +14777,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -14316,8 +14813,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -14429,8 +14926,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -14575,8 +15072,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -14634,8 +15131,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -14711,8 +15208,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -14784,8 +15281,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -14978,8 +15475,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -15112,8 +15609,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -15157,8 +15654,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -15194,8 +15691,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -15473,8 +15970,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -15677,8 +16174,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -15767,8 +16264,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -15916,8 +16413,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -16035,8 +16532,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -16128,8 +16625,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -16203,8 +16700,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -16246,8 +16743,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -16366,8 +16863,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -16456,8 +16953,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -16534,8 +17031,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -16591,8 +17088,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -16640,8 +17137,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -16702,8 +17199,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -16778,8 +17275,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -16893,8 +17390,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -16963,8 +17460,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -17010,8 +17507,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -17079,8 +17576,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -17247,8 +17744,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -17325,8 +17822,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -17379,8 +17876,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -17453,8 +17950,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -17615,8 +18112,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -17730,8 +18227,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -17810,8 +18307,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -17954,8 +18451,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -18031,8 +18528,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -18119,8 +18616,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -18202,8 +18699,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -18266,8 +18763,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -18328,8 +18825,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -18361,8 +18858,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -18605,8 +19102,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -18806,8 +19303,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -18836,8 +19333,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -18915,8 +19412,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -19118,8 +19615,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -19339,8 +19836,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -19526,8 +20023,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -19655,8 +20152,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -19845,8 +20342,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -19928,8 +20425,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -20100,8 +20597,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -20252,8 +20749,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -20421,8 +20918,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -20518,8 +21015,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -20607,8 +21104,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -20722,8 +21219,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -20839,8 +21336,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -20965,8 +21462,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -21040,8 +21537,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -21108,8 +21605,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -21213,8 +21710,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -21397,8 +21894,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -21539,8 +22036,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -21603,8 +22100,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -21703,8 +22200,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -21963,8 +22460,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -22142,8 +22639,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -22330,8 +22827,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -22527,8 +23024,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -22670,8 +23167,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -22809,8 +23306,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -22935,8 +23432,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -23214,8 +23711,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -23301,8 +23798,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -23409,8 +23906,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -23658,8 +24155,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -23750,8 +24247,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -23981,8 +24478,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -24102,8 +24599,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -24211,8 +24708,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -24304,8 +24801,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -24536,8 +25033,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -24738,8 +25235,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -24788,8 +25285,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -24896,8 +25393,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -24967,8 +25464,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -25021,8 +25518,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -25073,8 +25570,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -25163,8 +25660,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -25236,8 +25733,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -25330,8 +25827,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Effect.provide(
             Layer.mergeAll(
               IdAllocator.layer,
-              McpProviderSessions.layer,
-              NodeServices.layer,
+              BridgetTestSessions.layer,
+              Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
               NodeCrypto.layer,
             ),
           ),
@@ -25378,8 +25875,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -25422,8 +25919,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -25476,8 +25973,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -25533,8 +26030,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),

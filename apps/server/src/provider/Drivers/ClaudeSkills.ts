@@ -11,6 +11,10 @@ import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { parse as parseYamlDocument } from "yaml";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import {
+  claudeSettingsPaths as skillOverrideSettingsPaths,
+  findRepositoryRoot as findClaudeRepositoryRoot,
+} from "./ClaudeSettingsPaths.ts";
 
 import { claudeAccountConfigPath, readClaudeOauthAccount } from "../claudeResetCredits.ts";
 
@@ -143,29 +147,6 @@ function claudeManagedSettingsPaths(
   ];
 }
 
-/** Claude Code settings files, lowest precedence first. */
-function claudeSettingsPaths(
-  path: Path.Path,
-  configDirPath: string,
-  cwd: string | undefined,
-  platform: NodeJS.Platform,
-  environment: NodeJS.ProcessEnv,
-  repositoryRoot?: string,
-): ReadonlyArray<string> {
-  const root = repositoryRoot !== undefined && repositoryRoot !== cwd ? repositoryRoot : undefined;
-  return [
-    path.join(configDirPath, "settings.json"),
-    ...(cwd
-      ? [
-          path.join(cwd, ".claude", "settings.json"),
-          path.join(cwd, ".claude", "settings.local.json"),
-        ]
-      : []),
-    ...(root ? [path.join(root, ".claude", "settings.local.json")] : []),
-    ...claudeManagedSettingsPaths(path, platform, environment),
-  ];
-}
-
 // Untraced: skill discovery resolves every distinct plugin project path, too often for spans.
 const findRepositoryRoot = Effect.fnUntraced(function* (
   cwd: string,
@@ -274,11 +255,14 @@ const readSkillSettings = Effect.fn("readSkillSettings")(function* (
   const managedPluginNames = new Set<string>();
   const managedPaths = new Set(claudeManagedSettingsPaths(path, platform, environment));
   let syncedPluginsHidden = false;
-  const repositoryRoot = cwd === undefined ? undefined : yield* findRepositoryRoot(cwd);
+  const repositoryRoot =
+    cwd === undefined
+      ? undefined
+      : yield* findClaudeRepositoryRoot(cwd, "lenient").pipe(Effect.orElseSucceed(() => undefined));
   const projectSettingsPath =
     cwd === undefined ? undefined : path.join(cwd, ".claude", "settings.json");
 
-  for (const settingsPath of claudeSettingsPaths(
+  for (const settingsPath of skillOverrideSettingsPaths(
     path,
     configDirPath,
     cwd,
@@ -683,7 +667,7 @@ export const readClaudeSettingsEnv = Effect.fn("readClaudeSettingsEnv")(function
   const platform = yield* HostProcess.Platform;
   const configDirPath = yield* resolveClaudeConfigDirPath(config, environment, cwd);
   const settingsEnv: typeof SettingsEnv.Type = {};
-  for (const settingsPath of claudeSettingsPaths(
+  for (const settingsPath of skillOverrideSettingsPaths(
     path,
     configDirPath,
     undefined,

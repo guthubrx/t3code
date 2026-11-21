@@ -77,19 +77,7 @@ export function shouldShowInstanceBadge(
     readonly enabled: boolean;
   }>,
 ): boolean {
-  if (normalizeProviderAccentColor(entry.accentColor)) return true;
-  let sharedProviderCount = 0;
-  for (const candidate of entries) {
-    if (candidate.driverKind !== entry.driverKind) continue;
-    // Historical threads still need to distinguish accounts that are all disabled.
-    if (entry.enabled && !candidate.enabled) continue;
-    if (
-      entry.driverKind === "acpRegistry" &&
-      candidate.acpRegistryAgentId !== entry.acpRegistryAgentId
-    ) {
-      continue;
-    }
-    if (++sharedProviderCount > 1) return true;
-  }
+  void entry;
+  void entries;
   return false;
 }

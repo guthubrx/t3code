@@ -50,6 +50,8 @@ type ComposerTraitsTarget = {
   threadRef?: ScopedThreadRef | undefined;
   draftId?: DraftId | undefined;
   onDraftModelOptionsChange?: () => void;
+  /** A native conversation confirms option changes through its own transport. */
+  onModelOptionsChange?: TraitsSelectionInput["onModelOptionsChange"];
   model: string;
   models: ReadonlyArray<ServerProviderModel>;
   modelOptions: ReadonlyArray<ProviderOptionSelection> | undefined;
@@ -187,7 +189,7 @@ export function getComposerReasoningStep(input: {
 export function resolveComposerTraitsInput(
   input: ComposerTraitsTarget,
 ): TraitsSelectionInput | null {
-  const { threadRef, draftId, ...rest } = input;
+  const { threadRef, draftId, onDraftModelOptionsChange, onModelOptionsChange, ...rest } = input;
   const { selections } = resolveComposerOptionSelections(
     input.models,
     input.model,
@@ -195,7 +197,14 @@ export function resolveComposerTraitsInput(
     input.modelOptions,
     input.includePlanAgent,
   );
-  const persistence = threadRef ? { threadRef } : draftId ? { draftId } : null;
+  const draftCallback = onDraftModelOptionsChange ? { onDraftModelOptionsChange } : {};
+  const persistence = onModelOptionsChange
+    ? { onModelOptionsChange }
+    : threadRef
+      ? { threadRef, ...draftCallback }
+      : draftId
+        ? { draftId, ...draftCallback }
+        : null;
   if (!persistence) return null;
   return { ...rest, ...persistence, modelOptions: selections };
 }

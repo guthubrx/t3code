@@ -1,4 +1,5 @@
 import type {
+  BridgetLineageTask,
   OrchestrationV2ThreadShell,
   OrchestrationV2TurnItemStatus,
   OrchestrationProjectShell,
@@ -29,7 +30,94 @@ import { ThreadHoverCard } from "../ThreadHoverCard";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { cn } from "~/lib/utils";
+import bridgetLogoUrl from "~/assets/bridget-logo.svg";
 import { deriveProviderInstanceEntries, shouldShowInstanceBadge } from "../../providerInstances";
+
+/** Colour only attests a known local placement; legacy metadata stays neutral. */
+export function BridgetTaskIcon({
+  task,
+  className,
+}: {
+  task: BridgetLineageTask | undefined;
+  className?: string;
+}) {
+  const local = task?.placement === null;
+  const label = local
+    ? "Bridget · Local"
+    : task?.placement
+      ? "Bridget · Distant"
+      : "Bridget · Localisation inconnue";
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      className={cn(
+        "inline-block size-4 shrink-0",
+        !local && "bg-current text-muted-foreground",
+        className,
+      )}
+      style={
+        local
+          ? {
+              backgroundImage: `url(${JSON.stringify(bridgetLogoUrl)})`,
+              backgroundSize: "contain",
+              backgroundRepeat: "no-repeat",
+              backgroundPosition: "center",
+            }
+          : {
+              maskImage: `url(${JSON.stringify(bridgetLogoUrl)})`,
+              maskSize: "contain",
+              maskRepeat: "no-repeat",
+              maskPosition: "center",
+            }
+      }
+    />
+  );
+}
+
+/** A contact is an observation from the read, never a live connectivity clock. */
+export function BridgetTaskPlacement({
+  task,
+  compact = false,
+}: {
+  task: BridgetLineageTask | undefined;
+  compact?: boolean;
+}) {
+  /* oxlint-disable t3code/no-untranslated-copy -- Local French Bridget UI copy */
+  const placement = task?.placement;
+  if (placement === undefined) return <span>Métadonnées distantes indisponibles</span>;
+  if (placement === null) return <span>Aucun placement distant</span>;
+  const contact =
+    placement.contact_state === "stale"
+      ? "Contact perdu"
+      : placement.contact_state === "unknown"
+        ? "Contact inconnu"
+        : "Contact observé";
+  const observedAt =
+    placement.last_contact_at === null ? null : new Date(placement.last_contact_at * 1000);
+  return (
+    <span className="block min-w-0 break-words">
+      <span>{placement.display_name || placement.machine_id}</span>
+      {!compact && placement.display_name && placement.display_name !== placement.machine_id ? (
+        <span> ({placement.machine_id})</span>
+      ) : null}
+      <span> · {contact}</span>
+      {!compact ? (
+        <span className="block text-xs text-muted-foreground">
+          {observedAt === null ? (
+            "Date du contact inconnue"
+          ) : (
+            <>
+              Dernier contact observé :{" "}
+              <time dateTime={observedAt.toISOString()}>{observedAt.toLocaleString("fr-FR")}</time>
+            </>
+          )}
+        </span>
+      ) : null}
+    </span>
+  );
+  /* oxlint-enable t3code/no-untranslated-copy */
+}
 
 export function SubagentTooltipContent(props: {
   title: string;
@@ -43,7 +131,7 @@ export function SubagentTooltipContent(props: {
   elapsed?: ReactNode;
   parentThread?: Pick<OrchestrationV2ThreadShell, "projectId" | "worktreePath"> | undefined;
   childThread?:
-    | Pick<OrchestrationV2ThreadShell, "branch" | "worktreePath" | "modelSelection">
+    | Pick<OrchestrationV2ThreadShell, "branch" | "worktreePath" | "modelSelection" | "bridgetTask">
     | undefined;
   parentProject?: Pick<OrchestrationProjectShell, "workspaceRoot"> | undefined;
   childProject?: Pick<OrchestrationProjectShell, "id" | "title" | "workspaceRoot"> | undefined;
@@ -53,6 +141,7 @@ export function SubagentTooltipContent(props: {
 }) {
   const gt = useGT();
   const messages = useMessages();
+  const nativeTask = props.origin === "bridget_native" ? props.childThread?.bridgetTask : undefined;
   const childSelection =
     props.modelSelection ??
     (props.origin === "app_owned" ? props.childThread?.modelSelection : undefined);
@@ -134,6 +223,9 @@ export function SubagentTooltipContent(props: {
   return (
     <ThreadHoverCard title={props.title}>
       <div className="flex min-w-0 items-center gap-2">
+        {props.origin === "bridget_native" ? (
+          <BridgetTaskIcon task={nativeTask} className="size-3" />
+        ) : null}
         {driver ? (
           <ProviderInstanceIcon
             driverKind={driver}
@@ -150,6 +242,7 @@ export function SubagentTooltipContent(props: {
         )}
         <span className="inline-flex min-w-0 items-center gap-1 text-foreground/75">
           <span className="min-w-0 truncate">
+            {nativeTask ? `${nativeTask.agent_type} · ` : null}
             {showInstanceBadge ? `${modelLabel} · ${entry.displayName}` : modelLabel}
           </span>
           {effort || speed?.speedIcon ? (
@@ -197,6 +290,25 @@ export function SubagentTooltipContent(props: {
         </span>
         {props.elapsed}
       </div>
+      {props.origin === "bridget_native" ? <BridgetTaskPlacement task={nativeTask} /> : null}
+      {/* oxlint-disable t3code/no-untranslated-copy -- Local French Bridget UI copy */}
+      {nativeTask?.decision ? (
+        <span className="block min-w-0 break-words">
+          Choix{" "}
+          {nativeTask.decision.mode === "automatic"
+            ? "automatique"
+            : nativeTask.decision.mode === "fallback"
+              ? "de repli"
+              : "explicite"}{" "}
+          · {nativeTask.decision.candidate_id}
+          {nativeTask.decision.reason !== undefined ? (
+            <span className="block text-xs text-muted-foreground">
+              {nativeTask.decision.reason}
+            </span>
+          ) : null}
+        </span>
+      ) : null}
+      {/* oxlint-enable t3code/no-untranslated-copy */}
       {metadata.map(({ label, value }, index) => {
         const Icon =
           props.childThread?.branch && !(hasProjectRow && index === 0) ? GitBranchIcon : FolderIcon;

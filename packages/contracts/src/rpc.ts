@@ -45,6 +45,25 @@ import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
+import {
+  BridgetHumanView,
+  BridgetReadInput,
+  BridgetReadError,
+  BridgetWatchInput,
+  BridgetWatchEvent,
+} from "./bridget.ts";
+import {
+  BridgetLineageReadInput,
+  BridgetLineageView,
+  BridgetLineageWatchInput,
+  BridgetLineageJournalInput,
+  BridgetLineageJournal,
+  BridgetLineageCancelInput,
+  BridgetLineageCancelResult,
+  BridgetLineageComposeInput,
+  BridgetComposerState,
+  BridgetLineageError,
+} from "./bridgetLineage.ts";
 import { NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
 import { SecretReference } from "./secretReference.ts";
@@ -467,6 +486,13 @@ import { VcsError } from "./vcs.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 
 export const WS_METHODS = {
+  bridgetRead: "bridget.read",
+  bridgetWatch: "bridget.watch",
+  bridgetLineageRead: "bridget.lineage.read",
+  bridgetLineageWatch: "bridget.lineage.watch",
+  bridgetLineageJournal: "bridget.lineage.journal",
+  bridgetLineageCancel: "bridget.lineage.cancel",
+  bridgetLineageCompose: "bridget.lineage.compose",
   projectsListEntries: "projects.listEntries",
   projectsListIgnoredFiles: "projects.listIgnoredFiles",
   projectsReadFile: "projects.readFile",
@@ -1623,6 +1649,48 @@ const WsProjectsReadFileRpc = Rpc.make(WS_METHODS.projectsReadFile, {
   error: Schema.Union([ProjectReadFileError, EnvironmentAuthorizationError]),
 });
 
+const WsBridgetReadRpc = Rpc.make(WS_METHODS.bridgetRead, {
+  payload: BridgetReadInput,
+  success: BridgetHumanView,
+  error: Schema.Union([BridgetReadError, EnvironmentAuthorizationError]),
+});
+
+const WsBridgetWatchRpc = Rpc.make(WS_METHODS.bridgetWatch, {
+  payload: BridgetWatchInput,
+  success: BridgetWatchEvent,
+  error: Schema.Union([BridgetReadError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+const WsBridgetLineageReadRpc = Rpc.make(WS_METHODS.bridgetLineageRead, {
+  payload: BridgetLineageReadInput,
+  success: BridgetLineageView,
+  error: Schema.Union([BridgetLineageError, EnvironmentAuthorizationError]),
+});
+const WsBridgetLineageWatchRpc = Rpc.make(WS_METHODS.bridgetLineageWatch, {
+  payload: BridgetLineageWatchInput,
+  success: BridgetWatchEvent,
+  error: Schema.Union([BridgetLineageError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+const WsBridgetLineageJournalRpc = Rpc.make(WS_METHODS.bridgetLineageJournal, {
+  payload: BridgetLineageJournalInput,
+  success: BridgetLineageJournal,
+  error: Schema.Union([BridgetLineageError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+const WsBridgetLineageCancelRpc = Rpc.make(WS_METHODS.bridgetLineageCancel, {
+  payload: BridgetLineageCancelInput,
+  success: BridgetLineageCancelResult,
+  error: Schema.Union([BridgetLineageError, EnvironmentAuthorizationError]),
+});
+
+const WsBridgetLineageComposeRpc = Rpc.make(WS_METHODS.bridgetLineageCompose, {
+  payload: BridgetLineageComposeInput,
+  success: BridgetComposerState,
+  error: Schema.Union([BridgetLineageError, EnvironmentAuthorizationError]),
+});
+
 const WsProjectsWriteFileRpc = Rpc.make(WS_METHODS.projectsWriteFile, {
   payload: ProjectWriteFileInput,
   success: ProjectWriteFileResult,
@@ -2385,6 +2453,13 @@ export const WsRpcGroup = RpcGroup.make(
   WsIssueTrackersListRpc,
   WsIssueTrackersConnectRpc,
   WsIssueTrackersBindProjectRpc,
+  WsBridgetReadRpc,
+  WsBridgetWatchRpc,
+  WsBridgetLineageReadRpc,
+  WsBridgetLineageWatchRpc,
+  WsBridgetLineageJournalRpc,
+  WsBridgetLineageCancelRpc,
+  WsBridgetLineageComposeRpc,
   WsGuestShareCreateRpc,
   WsServerProbeRpc,
   WsServerGetConfigRpc,

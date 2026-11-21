@@ -23,6 +23,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
@@ -35,6 +36,7 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { buildCodexAdditionalContext } from "../provider/CodexDeveloperInstructions.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
@@ -57,6 +59,7 @@ import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 
 const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
+  Layer.provide(McpProviderSessions.layer),
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
   Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
 );
@@ -118,7 +121,29 @@ const readDelegatedTaskStatusTranscript = Effect.fn("readDelegatedTaskStatusTran
     // replaying the exit would kill the shared process and fail the parent run.
     return {
       ...transcript,
-      entries: transcript.entries.filter((entry) => entry.type !== "runtime_exit"),
+      entries: transcript.entries
+        .filter((entry) => entry.type !== "runtime_exit")
+        .map((entry) => {
+          if (entry.type !== "expect_outbound" || !Predicate.isObject(entry.frame)) return entry;
+          const frame = entry.frame;
+          if (frame.method !== "turn/start" || !Predicate.isObject(frame.params)) return entry;
+          const params = frame.params;
+          if ("additionalContext" in params) return entry;
+          const model = typeof params.model === "string" ? params.model : codexModel;
+          const reasoningEffort = typeof params.effort === "string" ? params.effort : undefined;
+          return {
+            ...entry,
+            frame: {
+              ...frame,
+              params: {
+                ...params,
+                additionalContext: buildCodexAdditionalContext({ model, reasoningEffort }, false, {
+                  hasT3Mcp: false,
+                }),
+              },
+            },
+          };
+        }),
     };
   },
   Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
@@ -289,7 +314,9 @@ describe("orchestrator MCP toolkit", () => {
           ),
         ),
         Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
-        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        Layer.provide(
+          Layer.mergeAll(NodeServices.layer, McpProviderSessions.layer, NodeCrypto.layer),
+        ),
       );
 
       yield* Effect.gen(function* () {

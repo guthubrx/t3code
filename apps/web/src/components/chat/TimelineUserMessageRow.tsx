@@ -1,4 +1,11 @@
 import { copySnapshot as copySnapshotToClipboard } from "./copySnapshot";
+import bridgetLogoUrl from "../../assets/bridget-logo.svg";
+import {
+  hasBridgetEnvelopeHeading,
+  hasBridgetDirectBatchHeading,
+  projectBridgetEnvelope,
+  type BridgetEnvelopePresentation,
+} from "./MessagesTimeline.logic";
 import { InlineAudioPreview } from "../files/InlineAudioPreview";
 import { filePreviewKind } from "@t3tools/shared/filePreview";
 import {
@@ -22,7 +29,7 @@ import { useEnvironment } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
-import { memo, use, useState, type ReactNode } from "react";
+import { memo, use, useState, useId, type ReactNode } from "react";
 import {
   createMessageAttachmentPreviewProjector,
   selectMessageImageResources,
@@ -37,6 +44,7 @@ import ChatMarkdown from "../ChatMarkdown";
 import {
   CalendarClockIcon,
   ChevronDownIcon,
+  ChevronRightIcon,
   DownloadIcon,
   EyeIcon,
   type LucideIcon,
@@ -511,6 +519,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
     senderRef !== null &&
     (row.message.linkedSender === undefined || linkedSenderEnvironment !== null);
   const resolvedContext = resolveUserMessageContext({ ...row.message, text: userMessage.text });
+  const bridgetEnvelope = projectBridgetEnvelope(resolvedContext.text);
   const previewImages = userImages.filter((image) => image.name.startsWith("preview-annotation-"));
   const revertTurnCount = row.revertTurnCount;
   const attachmentReferences = collectComposerContextReferences(resolvedContext.text).flatMap(
@@ -881,7 +890,13 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
         )}
         {copyText && (
           <MessageCopyButton
-            text={contextClipboardFragment ? copyText : plainText}
+            text={
+              bridgetEnvelope?.isDirectBatch || hasBridgetDirectBatchHeading(row.message.text)
+                ? row.message.text
+                : contextClipboardFragment
+                  ? copyText
+                  : replaceComposerContextReferences(copyText, (reference) => reference.label)
+            }
             {...(contextClipboardFragment
               ? {
                   extraFlavors: {
@@ -941,20 +956,22 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
       ) : null}
       <div
         className={cn(
-          "relative min-w-0 max-w-[80%] rounded-2xl text-message-foreground",
+          bridgetEnvelope
+            ? "relative min-w-0 max-w-[92%] text-message-foreground sm:max-w-[80%]"
+            : "relative min-w-0 max-w-[80%] rounded-2xl text-message-foreground",
           (mediaAboveText || row.groupedWithPrevious) && "rounded-tr-md",
           row.groupedWithNext && "rounded-br-md",
           BUBBLE_CHIP_CLASS_NAME,
           userMessage.attribution === "guest"
             ? guestBubbleClassName(false)
-            : !mediaOnly && !fileCardsOnly && !audioOnly && "bg-message",
-          !folded && !mediaOnly && !fileCardsOnly && !audioOnly && "p-3",
+            : !bridgetEnvelope && !mediaOnly && !fileCardsOnly && !audioOnly && "bg-message",
+          !bridgetEnvelope && !folded && !mediaOnly && !fileCardsOnly && !audioOnly && "p-3",
           folded && expanded && "w-full",
         )}
         data-user-message-bubble=""
       >
         {/* Outside the fold so a collapsed message still has a heading to navigate to. */}
-        {mediaAboveText ? null : (
+        {mediaAboveText || bridgetEnvelope ? null : (
           <MessageAuthorHeading>
             {folded
               ? senderLabel
@@ -1052,7 +1069,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                           type="button"
                           aria-label={gt("Preview {label}", { label })}
                           onClick={() => ctx.onFileOpen(file)}
-                          className="focus-visible:ring-ring/70 flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-1 text-left text-sm hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:outline-none"
+                          className="focus-visible:ring-ring/70 flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-1 text-left text-sm hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-inset focus-visible:outline-none"
                         >
                           {fileIdentity}
                           <EyeIcon className="size-4 shrink-0" />
@@ -1101,7 +1118,10 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
             {fileCardsOnly || audioOnly ? null : (
               <div onCopyCapture={onBodyCopyCapture}>
                 <CollapsibleUserMessageBody
+                  key={`${ctx.routeThreadKey}:${row.message.id}`}
                   text={resolvedContext.text}
+                  bridgetEnvelope={bridgetEnvelope}
+                  anchorKey={row.id}
                   renderContextReference={renderContextReference}
                   skills={ctx.skills}
                   markdownCwd={ctx.markdownCwd}
@@ -1217,6 +1237,8 @@ const COLLAPSED_USER_MESSAGE_FADE_MASK = `linear-gradient(to bottom, black calc(
 
 const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(props: {
   text: string;
+  bridgetEnvelope?: BridgetEnvelopePresentation | null;
+  anchorKey?: string;
   renderContextReference: (reference: ChatMarkdownContextReference) => ReactNode;
   skills: ReadonlyArray<ServerProviderSkill>;
   markdownCwd: string | undefined;
@@ -1231,6 +1253,11 @@ const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(prop
   );
   const isCollapsed = canCollapse && !expanded;
   const showCollapseControl = canCollapse;
+
+  if (props.bridgetEnvelope) {
+    // This presentation branch shares the original row, copy/actions and markdown renderer.
+    return <BridgetMessageBody {...props} envelope={props.bridgetEnvelope} />;
+  }
 
   return (
     <div>
@@ -1289,6 +1316,160 @@ const USER_MESSAGE_REMARK_PLUGINS = [
   remarkEnableOrderedListNumbers,
 ];
 
+function BridgetMessageBody(props: {
+  text: string;
+  envelope: BridgetEnvelopePresentation;
+  anchorKey?: string;
+  renderContextReference: (reference: ChatMarkdownContextReference) => ReactNode;
+  skills: ReadonlyArray<ServerProviderSkill>;
+  markdownCwd: string | undefined;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const contentId = useId();
+  const detailsId = useId();
+  const [expanded, setExpanded] = useState(false);
+  const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const [openMembers, setOpenMembers] = useState<ReadonlySet<number>>(() => new Set([0]));
+  const toggle = (details: boolean) => {
+    const next = !(details ? detailsExpanded : expanded);
+    if (props.anchorKey) ctx.onToggleWorkEntry(props.anchorKey, !next);
+    if (details) setDetailsExpanded(next);
+    else setExpanded(next);
+  };
+  const toggleMember = (index: number) => {
+    const next = !openMembers.has(index);
+    if (props.anchorKey) ctx.onToggleWorkEntry(props.anchorKey, !next);
+    setOpenMembers((current) => {
+      const updated = new Set(current);
+      if (next) updated.add(index);
+      else updated.delete(index);
+      return updated;
+    });
+  };
+
+  return (
+    <div data-bridget-card="true">
+      {/* oxlint-disable t3code/no-untranslated-copy -- Local French Bridget UI copy */}
+      <button
+        type="button"
+        data-bridget-toggle="true"
+        data-scroll-anchor-ignore
+        aria-expanded={expanded}
+        aria-controls={contentId}
+        aria-label={`Bridget · ${props.envelope.isDirectBatch ? "Messages groupés" : props.envelope.label} · ${props.envelope.kind}`}
+        className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-0.5 py-1 text-left text-secondary-label focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset"
+        onClick={() => toggle(false)}
+      >
+        <img src={bridgetLogoUrl} alt="" className="size-6 shrink-0" />
+        <span className="min-w-0 flex-1 truncate text-sm">
+          {props.envelope.isDirectBatch ? "Messages groupés" : props.envelope.label}
+        </span>
+        <span className="max-w-[50%] shrink-0 truncate text-2xs">{props.envelope.kind}</span>
+        <ChevronRightIcon
+          aria-hidden
+          className={cn("size-3.5 shrink-0", expanded && "rotate-90")}
+        />
+      </button>
+      <div id={contentId} hidden={!expanded}>
+        {expanded && (
+          <div className="space-y-2 px-0.5 pt-1 pb-1">
+            {props.envelope.messages ? (
+              <div className="space-y-1">
+                {props.envelope.messages.map((message, index) => {
+                  const memberId = `${contentId}-member-${index}`;
+                  const memberExpanded = openMembers.has(index);
+                  return (
+                    <section key={message.key} className="min-w-0 py-1 first:pt-0 last:pb-0">
+                      <button
+                        type="button"
+                        data-bridget-member-toggle={index}
+                        data-scroll-anchor-ignore
+                        aria-label={`Message ${index + 1} de ${message.label}`}
+                        aria-expanded={memberExpanded}
+                        aria-controls={memberId}
+                        className="flex w-full min-w-0 cursor-pointer items-start gap-2 rounded-md py-1 text-left focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset"
+                        onClick={() => toggleMember(index)}
+                      >
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-sm font-medium wrap-anywhere">
+                            {message.label}
+                          </span>
+                          <span
+                            data-bridget-member-preview="true"
+                            className="block truncate text-xs text-secondary-label"
+                          >
+                            {message.preview}
+                          </span>
+                        </span>
+                        <ChevronRightIcon
+                          aria-hidden
+                          className={cn(
+                            "mt-0.5 size-3.5 shrink-0 text-secondary-label",
+                            memberExpanded && "rotate-90",
+                          )}
+                        />
+                      </button>
+                      <div id={memberId} hidden={!memberExpanded}>
+                        {memberExpanded && (
+                          <div className="pt-1 pb-1">
+                            <UserMessageBody
+                              text={message.text}
+                              renderContextReference={props.renderContextReference}
+                              skills={props.skills}
+                              markdownCwd={props.markdownCwd}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    </section>
+                  );
+                })}
+              </div>
+            ) : (
+              <UserMessageBody
+                text={props.envelope.readableText}
+                renderContextReference={props.renderContextReference}
+                skills={props.skills}
+                markdownCwd={props.markdownCwd}
+              />
+            )}
+            {!props.envelope.isDirectBatch && (
+              <>
+                <button
+                  type="button"
+                  data-bridget-details-toggle="true"
+                  data-scroll-anchor-ignore
+                  aria-expanded={detailsExpanded}
+                  aria-controls={detailsId}
+                  className="flex cursor-pointer items-center gap-1 rounded-sm text-xs text-secondary-label hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
+                  onClick={() => toggle(true)}
+                >
+                  <ChevronRightIcon
+                    aria-hidden
+                    className={cn("size-3", detailsExpanded && "rotate-90")}
+                  />
+                  Détails techniques
+                </button>
+                {/* oxlint-enable t3code/no-untranslated-copy */}
+                <div id={detailsId} hidden={!detailsExpanded}>
+                  {detailsExpanded && (
+                    <pre
+                      data-bridget-raw="true"
+                      className="max-h-96 overflow-auto whitespace-pre-wrap wrap-anywhere p-0.5 text-xs text-secondary-label"
+                    >
+                      {props.text}
+                    </pre>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 const UserMessageBody = memo(function UserMessageBody(props: {
   text: string;
   renderContextReference?: (reference: ChatMarkdownContextReference) => ReactNode;
@@ -1305,7 +1486,11 @@ const UserMessageBody = memo(function UserMessageBody(props: {
       cwd={props.markdownCwd}
       threadRef={ctx.threadRef ?? undefined}
       skills={props.skills}
-      className="text-message-foreground user-message-markdown"
+      className={cn(
+        "text-message-foreground user-message-markdown",
+        hasBridgetEnvelopeHeading(props.text) &&
+          "[&>p:first-child]:text-secondary-label [&>p:first-child]:text-xs",
+      )}
       lineBreaks
       parseRawHtml={false}
       extraRemarkPlugins={USER_MESSAGE_REMARK_PLUGINS}

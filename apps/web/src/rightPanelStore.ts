@@ -32,6 +32,7 @@ const RIGHT_PANEL_KINDS = [
   "issue",
   "thread",
   "linked-thread",
+  "bridget",
 ] as const;
 export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
 
@@ -103,6 +104,7 @@ export type RightPanelSurface =
       key: string;
       url?: string;
     }
+  | { id: "bridget"; kind: "bridget" }
   /**
    * A thread of the panel's environment shown beside it: a side chat or a subagent. Which one is
    * the thread's own lineage, so the surface only names it.
@@ -166,6 +168,9 @@ export interface ThreadPanelVisibility {
 
 interface RightPanelStoreState {
   byThreadKey: Record<string, ThreadRightPanelState>;
+  /** Only references; closing or rebuilding surfaces must not lose the human choice. */
+  bridgetSelectionByContextKey: Record<string, string>;
+  setBridgetSelection: (contextKey: string, sharedThreadId: string | null) => void;
   pendingMaximizeThreadKey: string | null;
   requestMaximize: (ref: ScopedThreadRef) => void;
   consumeMaximizeRequest: (ref: ScopedThreadRef) => boolean;
@@ -297,6 +302,8 @@ const singletonSurface = (
       return { id: "files", kind };
     case "pull-requests":
       return { id: "pull-requests", kind };
+    case "bridget":
+      return { id: "bridget", kind };
     case "device":
       return { id: "device", kind };
   }
@@ -589,12 +596,35 @@ function normalizeRevealLine(line: number | undefined): number | null {
   return Math.max(1, Math.trunc(line));
 }
 
+function parseBridgetContextKey(key: string): string[] | null {
+  try {
+    const parts: unknown = JSON.parse(key);
+    return Array.isArray(parts) &&
+      parts.length === 3 &&
+      parts.every((part) => typeof part === "string" && part.length > 0) &&
+      JSON.stringify(parts) === key
+      ? parts
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+const isBridgetUuid = (value: unknown): value is string =>
+  typeof value === "string" &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
+
 export function migratePersistedRightPanelState(persistedState: unknown): {
   byThreadKey: Record<string, ThreadRightPanelState>;
+  bridgetSelectionByContextKey: Record<string, string>;
   threadPanelVisibilityByThreadKey: Record<string, ThreadPanelVisibility>;
 } {
   if (!persistedState || typeof persistedState !== "object") {
-    return { byThreadKey: {}, threadPanelVisibilityByThreadKey: {} };
+    return {
+      bridgetSelectionByContextKey: {},
+      byThreadKey: {},
+      threadPanelVisibilityByThreadKey: {},
+    };
   }
   const byThreadKey =
     "byThreadKey" in persistedState &&
@@ -755,6 +785,18 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
             }),
         )
       : {};
+  const selections =
+    "bridgetSelectionByContextKey" in persistedState
+      ? persistedState.bridgetSelectionByContextKey
+      : null;
+  const bridgetSelectionByContextKey =
+    selections && typeof selections === "object"
+      ? Object.fromEntries(
+          Object.entries(selections).filter(
+            ([key, value]) => parseBridgetContextKey(key) !== null && isBridgetUuid(value),
+          ),
+        )
+      : {};
   const threadPanelVisibilityByThreadKey =
     "threadPanelVisibilityByThreadKey" in persistedState &&
     persistedState.threadPanelVisibilityByThreadKey &&
@@ -770,13 +812,35 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
           }),
         )
       : {};
-  return { byThreadKey, threadPanelVisibilityByThreadKey };
+  return { bridgetSelectionByContextKey, byThreadKey, threadPanelVisibilityByThreadKey };
 }
 
 export const useRightPanelStore = create<RightPanelStoreState>()(
   persist(
     (set, get) => ({
       byThreadKey: {},
+      bridgetSelectionByContextKey: {},
+      setBridgetSelection: (contextKey, sharedThreadId) => {
+        if (
+          !parseBridgetContextKey(contextKey) ||
+          (sharedThreadId !== null && !isBridgetUuid(sharedThreadId))
+        )
+          return;
+        set((state) => {
+          if ((state.bridgetSelectionByContextKey[contextKey] ?? null) === sharedThreadId)
+            return state;
+          if (sharedThreadId !== null)
+            return {
+              bridgetSelectionByContextKey: {
+                ...state.bridgetSelectionByContextKey,
+                [contextKey]: sharedThreadId,
+              },
+            };
+          const { [contextKey]: _removed, ...bridgetSelectionByContextKey } =
+            state.bridgetSelectionByContextKey;
+          return { bridgetSelectionByContextKey };
+        });
+      },
       pendingMaximizeThreadKey: null,
       requestMaximize: (ref) => set({ pendingMaximizeThreadKey: scopedThreadKey(ref) }),
       consumeMaximizeRequest: (ref) => {
@@ -1355,11 +1419,19 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
       removeThread: (ref) =>
         set((state) => {
           const threadKey = scopedThreadKey(ref);
+          const bridgetSelectionByContextKey = Object.fromEntries(
+            Object.entries(state.bridgetSelectionByContextKey).filter(([key]) => {
+              const parts = parseBridgetContextKey(key);
+              return parts?.[0] !== ref.environmentId || parts?.[2] !== ref.threadId;
+            }),
+          );
           if (
             !(threadKey in state.byThreadKey) &&
             !(threadKey in state.threadPanelVisibilityByThreadKey) &&
             !(threadKey in state.userActionRevisionByThreadKey) &&
-            !(threadKey in state.closeRevisionByThreadKey)
+            !(threadKey in state.closeRevisionByThreadKey) &&
+            Object.keys(bridgetSelectionByContextKey).length ===
+              Object.keys(state.bridgetSelectionByContextKey).length
           ) {
             return state;
           }
@@ -1371,6 +1443,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
           const { [threadKey]: _closeRevision, ...closeRevisionByThreadKey } =
             state.closeRevisionByThreadKey;
           return {
+            bridgetSelectionByContextKey,
             byThreadKey,
             threadPanelVisibilityByThreadKey,
             userActionRevisionByThreadKey,
@@ -1385,6 +1458,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         resolveStorage(typeof window !== "undefined" ? window.localStorage : undefined),
       ),
       partialize: (state) => ({
+        bridgetSelectionByContextKey: state.bridgetSelectionByContextKey,
         byThreadKey: Object.fromEntries(
           Object.entries(state.byThreadKey).flatMap(([threadKey, threadState]) =>
             isPullRequestsPanelKey(threadKey)
@@ -1405,6 +1479,10 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         ),
       }),
       migrate: migratePersistedRightPanelState,
+      merge: (persisted, current) => ({
+        ...current,
+        ...migratePersistedRightPanelState(persisted),
+      }),
     },
   ),
 );

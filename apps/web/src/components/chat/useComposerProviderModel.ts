@@ -14,6 +14,7 @@ import {
 import {
   NO_PROVIDER_MODEL_SELECTION,
   providerInstanceEntriesFor,
+  deriveProviderInstanceEntries,
   type ProviderInstanceEntry,
 } from "../../providerInstances";
 import { type UnifiedSettings } from "@t3tools/contracts/settings";
@@ -37,6 +38,8 @@ export function useComposerProviderModel(
     readonly projectModelSelection: ModelSelection | null | undefined;
     readonly promptInjectionState: ReturnType<typeof getComposerPromptInjectionState>;
     readonly threadStarted: boolean;
+    /** A native target confirms its own selection; draft preferences must not replace it. */
+    readonly confirmedSelection?: ModelSelection | null;
   },
 ) {
   const {
@@ -53,37 +56,50 @@ export function useComposerProviderModel(
     threadStarted,
   } = input;
   const draftModelState = useComposerDraftModelState(threadRef);
-  const providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry> = providerInstanceEntriesFor(
-    providerStatuses,
-    settings,
-    activeProjectId,
-  );
+  const providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry> =
+    input.confirmedSelection !== undefined
+      ? deriveProviderInstanceEntries(providerStatuses)
+      : providerInstanceEntriesFor(providerStatuses, settings, activeProjectId);
   const selection = resolveComposerProviderSelection({
     entries: providerInstanceEntries,
-    candidateInstanceIds: [
-      draftModelSelectionApplies(draftModelState, threadStarted)
-        ? draftModelState.activeProvider
-        : null,
-      ...candidateInstanceIds,
-    ],
+    candidateInstanceIds:
+      input.confirmedSelection !== undefined
+        ? [input.confirmedSelection?.instanceId]
+        : [
+            draftModelSelectionApplies(draftModelState, threadStarted)
+              ? draftModelState.activeProvider
+              : null,
+            ...candidateInstanceIds,
+          ],
     lockedProvider,
-    lockedInstanceId,
+    lockedInstanceId:
+      input.confirmedSelection !== undefined
+        ? input.confirmedSelection?.instanceId
+        : lockedInstanceId,
   });
   const selectedInstanceId =
     selection.selectedProviderEntry?.instanceId ?? NO_PROVIDER_MODEL_SELECTION.instanceId;
   const selectedProvider: ProviderDriverKind =
     selection.selectedProviderEntry?.driverKind ?? selection.requestedDriverKind;
-  const modelState = deriveEffectiveComposerModelState({
-    draft: draftModelState,
-    threadStarted,
-    providers: providerStatuses,
-    selectedProvider,
-    selectedInstanceId,
-    requestedInstanceId: selection.requestedInstanceId,
-    threadModelSelection,
-    projectModelSelection,
-    settings,
-  });
+  const modelState =
+    input.confirmedSelection !== undefined
+      ? {
+          selectedModel: input.confirmedSelection?.model ?? "",
+          modelOptions: input.confirmedSelection?.options
+            ? { [input.confirmedSelection.instanceId]: input.confirmedSelection.options }
+            : null,
+        }
+      : deriveEffectiveComposerModelState({
+          draft: draftModelState,
+          threadStarted,
+          providers: providerStatuses,
+          selectedProvider,
+          selectedInstanceId,
+          requestedInstanceId: selection.requestedInstanceId,
+          threadModelSelection,
+          projectModelSelection,
+          settings,
+        });
   const selectedProviderModels = selection.selectedProviderEntry?.models ?? NO_PROVIDER_MODELS;
   const composerProviderState = getComposerProviderState({
     provider: selectedProvider,

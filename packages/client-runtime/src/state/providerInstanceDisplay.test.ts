@@ -57,14 +57,30 @@ describe("shouldShowInstanceBadge", () => {
     expect(shouldShowInstanceBadge(devin, [mistral, devin])).toBe(false);
   });
 
-  it("distinguishes registry instances whose agent identity is unavailable", () => {
-    const entry = { driverKind: acpRegistry, enabled: true };
-    expect(shouldShowInstanceBadge(entry, [entry, { ...entry }])).toBe(true);
+  it("hides badges for multiple instances of the same ACP agent", () => {
+    const first = { driverKind: acpRegistry, acpRegistryAgentId: "mistral-vibe", enabled: true };
+    const second = { ...first, enabled: true };
+    expect(shouldShowInstanceBadge(first, [first, second])).toBe(false);
   });
 
-  it("shows the badge when the entry has an accent color", () => {
+  it("uses the icon accent on a single ACP agent", () => {
+    const entry = {
+      driverKind: acpRegistry,
+      acpRegistryAgentId: "mistral-vibe",
+      accentColor: "#ff8800",
+      enabled: true,
+    };
+    expect(shouldShowInstanceBadge(entry, [entry])).toBe(false);
+  });
+
+  it("hides badges for registry instances whose agent identity is unavailable", () => {
+    const entry = { driverKind: acpRegistry, enabled: true };
+    expect(shouldShowInstanceBadge(entry, [entry, { ...entry, enabled: true }])).toBe(false);
+  });
+
+  it("hides the badge when the entry has an accent color", () => {
     const entry = { driverKind: codex, accentColor: "#ff8800", enabled: true };
-    expect(shouldShowInstanceBadge(entry, [entry])).toBe(true);
+    expect(shouldShowInstanceBadge(entry, [entry])).toBe(false);
   });
 
   it("ignores a non-hex accent color", () => {
@@ -72,19 +88,19 @@ describe("shouldShowInstanceBadge", () => {
     expect(shouldShowInstanceBadge(entry, [entry])).toBe(false);
   });
 
-  it("shows the badge when two entries share a driver, even without an accent", () => {
+  it("hides the badge when two entries share a driver, even without an accent", () => {
     const first = { driverKind: codex, accentColor: undefined, enabled: true };
     const second = { driverKind: codex, accentColor: undefined, enabled: true };
-    expect(shouldShowInstanceBadge(first, [first, second])).toBe(true);
+    expect(shouldShowInstanceBadge(first, [first, second])).toBe(false);
   });
 
-  it("ignores disabled siblings for enabled instances while distinguishing historical owners", () => {
+  it("ignores disabled siblings for enabled instances while hiding historical owners", () => {
     const enabled = { driverKind: codex, enabled: true };
     const disabled = { driverKind: codex, enabled: false };
 
     expect(shouldShowInstanceBadge(enabled, [enabled, disabled])).toBe(false);
-    expect(shouldShowInstanceBadge(disabled, [enabled, disabled])).toBe(true);
-    expect(shouldShowInstanceBadge(disabled, [disabled, { ...disabled }])).toBe(true);
+    expect(shouldShowInstanceBadge(disabled, [enabled, disabled])).toBe(false);
+    expect(shouldShowInstanceBadge(disabled, [disabled, { ...disabled }])).toBe(false);
     expect(shouldShowInstanceBadge(disabled, [disabled])).toBe(false);
   });
 });

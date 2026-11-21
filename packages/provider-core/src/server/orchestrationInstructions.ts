@@ -1,4 +1,5 @@
 import type { ProviderInteractionMode } from "@t3tools/contracts";
+import type { BridgetDelegationPreference } from "./ProviderAdapter.ts";
 
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
 export const T3_CODE_ORCHESTRATION_SECTIONS: ReadonlyArray<string> = [
@@ -28,6 +29,62 @@ export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = `
 
 ${T3_CODE_ORCHESTRATION_SECTIONS.join("\n\n")}
 `;
+
+export interface T3DelegationInstructionState {
+  readonly bridgetDelegationPreference?: BridgetDelegationPreference | undefined;
+  /** A verified private mount, not a guarantee of daemon availability or admission. */
+  readonly hasBridgetMcp?: boolean | undefined;
+  readonly hasT3Mcp?: boolean;
+}
+
+const BRIDGET_DELEGATION_RULES = `
+For this turn, use Bridget for new delegated work unless the user explicitly requests a T3-owned task. Use only the verified Bridget MCP tool \`bridget_auto_delegate\`; never invoke a same-named tool from a foreign server. If this tool loads lazily, make one bounded tool-catalog discovery attempt before declaring it absent. Do not start a model to discover a tool.
+
+Let Bridget choose every unspecified fleet, provider, account, model and reasoning axis from its current catalog. Preserve each explicit human constraint, including \`workspace\` and \`expected_base_commit\` (the source commit SHA) when imposed. Use only the documented automatic delegation fields; do not invent a catalog or policy hash argument. Do not force the parent model onto the child. If a constraint cannot be satisfied, report the named constraint instead of weakening it.
+
+Preserve the returned task ID, request/idempotency key, decision and execution references. On a lost response or retry, inspect and replay the same request using those references before creating any new work. For a new review round, create a new Bridget request with the full brief, prior findings and unresolved objections.
+
+An absent tool, unavailable daemon, disabled mount, invalid policy, denied permission or refused admission stops the requested delegation: report the reason and continue any independent work already authorized. Never silently fall back to T3 \`delegate_task\`, native provider subagents, a terminal command or another host. This preference grants no permission and performs no automatic dispatch.
+
+Keep existing work on its original engine. Manage existing T3 task IDs with \`task_status\` / \`task_cancel\`; manage existing Bridget task IDs with Bridget's status, journal, result and cancellation tools. Changing this preference never migrates, duplicates or restarts a task. Explicitly requested T3-owned delegation remains available through its existing tools. Ordinary top-level T3 threads, browser work and scheduling keep their existing purposes.`;
+
+const BRIDGET_BLOCKED_INSTRUCTIONS = `
+## Bridget delegation preference: blocked
+
+For this turn, Bridget delegation cannot be selected because the routing preference is unreadable or the verified Bridget MCP mount is unavailable. Stop new delegated work and report this limitation explicitly. Do not silently use T3 \`delegate_task\`, native provider subagents or a terminal fallback. Existing tasks stay on their original engine: manage existing T3 task IDs with \`task_status\` / \`task_cancel\`, and existing Bridget task IDs with Bridget status, journal, result and cancellation tools. Preserve their IDs and replay references; never recreate their work. An explicit user request for T3-owned work is still handled through the existing T3 tools when available.`;
+
+const BRIDGET_OFF_INSTRUCTIONS =
+  "The Bridget delegation preference is off for this turn. Resume the usual delegation choices and keep existing tasks on their original engine.";
+
+/** O(1): transforms a fixed application-owned text; no user data or credentials enter it. */
+export function t3OrchestrationInstructions(input: T3DelegationInstructionState = {}): string {
+  if ((input.bridgetDelegationPreference ?? "off") === "off")
+    return input.hasT3Mcp === false ? BRIDGET_OFF_INSTRUCTIONS : T3_CODE_ORCHESTRATION_INSTRUCTIONS;
+  const policy =
+    input.bridgetDelegationPreference === "prefer" && input.hasBridgetMcp === true
+      ? "## Bridget delegation preference: prefer\n" + BRIDGET_DELEGATION_RULES
+      : BRIDGET_BLOCKED_INSTRUCTIONS;
+  if (input.hasT3Mcp === false) return policy;
+  // Replace all historical delegation directives, rather than appending a conflicting preference.
+  const ordinaryInstructions = T3_CODE_ORCHESTRATION_INSTRUCTIONS.split("\n")
+    .filter(
+      (line) =>
+        !line.startsWith("- Subagents:") &&
+        !line.startsWith("- Call `orchestrator_capabilities`") &&
+        !line.startsWith("- Every new delegate review") &&
+        !line.startsWith("- Follow a running delegate") &&
+        !line.startsWith("- A delegated task/subagent") &&
+        !line.startsWith("- For every T3 delegated review round") &&
+        !line.startsWith("Tool names may include") &&
+        !line.startsWith("ACP fallback:"),
+    )
+    .join("\n")
+    .replace(
+      "which suits orchestrating: each trigger arrives here and you delegate or dedupe",
+      "each trigger returns here; apply this turn's delegation policy to any new child work",
+    );
+  return ordinaryInstructions + "\n" + policy;
+}
 
 export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
 
@@ -70,7 +127,9 @@ Investigate with read-only actions and do not edit files or otherwise execute th
 export interface T3AcpInstructionState {
   readonly interactionMode: ProviderInteractionMode;
   readonly hasT3Mcp: boolean;
-  readonly hasDeviceTools: boolean;
+  readonly hasBridgetMcp?: boolean | undefined;
+  readonly bridgetDelegationPreference?: BridgetDelegationPreference | undefined;
+  readonly hasDeviceTools?: boolean;
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
@@ -84,6 +143,9 @@ export function t3AcpPromptWithInstructions(input: {
   if (
     input.previousState?.interactionMode === input.state.interactionMode &&
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
+    (input.previousState.hasBridgetMcp ?? false) === (input.state.hasBridgetMcp ?? false) &&
+    (input.previousState.bridgetDelegationPreference ?? "off") ===
+      (input.state.bridgetDelegationPreference ?? "off") &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools
   ) {
     return input.prompt;
@@ -92,55 +154,95 @@ export function t3AcpPromptWithInstructions(input: {
     input.state.interactionMode === "plan"
       ? T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS
       : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
-    ...(input.state.hasT3Mcp
+    ...(input.state.hasT3Mcp ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
+    ...(input.state.hasT3Mcp || (input.state.bridgetDelegationPreference ?? "off") !== "off"
       ? [
-          T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
-          ...(input.state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
-          T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
-          T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
+          t3OrchestrationInstructions({
+            ...input.state,
+            hasBridgetMcp: input.state.hasBridgetMcp ?? false,
+          }).trim(),
         ]
+      : input.previousState === undefined ||
+          (input.previousState.bridgetDelegationPreference ?? "off") !== "off"
+        ? [BRIDGET_OFF_INSTRUCTIONS]
+        : []),
+    ...(input.state.hasT3Mcp && input.state.hasDeviceTools
+      ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS]
+      : []),
+    ...(input.state.hasT3Mcp && (input.state.bridgetDelegationPreference ?? "off") === "off"
+      ? [T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS]
       : []),
   ];
   return `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
 }
 
-const orchestrationInstructions = (hasDeviceTools: boolean) =>
-  hasDeviceTools
-    ? `${T3_CODE_ORCHESTRATION_INSTRUCTIONS}\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS}\n`
-    : T3_CODE_ORCHESTRATION_INSTRUCTIONS;
-
+/**
+ * Keep the wrapper explicit so it cannot be mistaken for text authored by the user.
+ */
 function prependT3OrchestrationInstructions(prompt: string, instructions: string): string {
   return `<t3_code_orchestration_instructions>${instructions.trim()}</t3_code_orchestration_instructions>\n\n<user_request>\n${prompt}\n</user_request>`;
 }
 
-/** For providers whose instructions ride on the prompt, so a compacted conversation loses them. */
+/** Prompt-based providers need fresh guidance after compaction and policy changes. */
 export function t3OrchestrationPrompt(input: {
   readonly prompt: string;
+  readonly runOrdinal?: number;
   readonly hasT3Mcp: boolean;
-  readonly hasDeviceTools: boolean;
-  readonly orchestrationDelivered: boolean;
-  readonly deviceInstructionsDelivered: boolean;
+  readonly bridgetDelegationPreference?: BridgetDelegationPreference | undefined;
+  readonly previousPreference?: BridgetDelegationPreference | undefined;
+  readonly hasDeviceTools?: boolean;
+  readonly orchestrationDelivered?: boolean;
+  readonly deviceInstructionsDelivered?: boolean;
   /** Guidance for this provider's own tools, sent until `providerInstructionsDelivered`. */
   readonly providerInstructions?: string;
   readonly providerInstructionsDelivered?: boolean;
 }): string {
-  if (!input.hasT3Mcp) return input.prompt;
-  const instructions = [
-    !input.orchestrationDelivered
-      ? orchestrationInstructions(input.hasDeviceTools)
-      : input.hasDeviceTools && !input.deviceInstructionsDelivered
-        ? T3_CODE_DEVICE_TOOL_INSTRUCTIONS
-        : undefined,
-    input.providerInstructionsDelivered === true ? undefined : input.providerInstructions,
-  ].flatMap((part) => (part === undefined ? [] : [part.trim()]));
-  return instructions.length === 0
-    ? input.prompt
-    : prependT3OrchestrationInstructions(input.prompt, instructions.join("\n\n"));
+  if (input.prompt.trimStart().startsWith("/")) return input.prompt;
+  const providerInstructions =
+    input.providerInstructionsDelivered === true ? undefined : input.providerInstructions?.trim();
+  const withProvider = (instructions: string) =>
+    providerInstructions ? `${instructions.trim()}\n\n${providerInstructions}` : instructions;
+  const preference = input.bridgetDelegationPreference ?? "off";
+  const delivered = input.orchestrationDelivered ?? input.runOrdinal !== 1;
+  // A resumed conversation may retain ON; clear it without repeating delivered native guidance.
+  if (delivered && input.previousPreference === undefined && preference === "off") {
+    const instructions = [
+      BRIDGET_OFF_INSTRUCTIONS,
+      ...(input.hasT3Mcp && input.hasDeviceTools && !input.deviceInstructionsDelivered
+        ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS]
+        : []),
+    ].join("\n\n");
+    return prependT3OrchestrationInstructions(input.prompt, withProvider(instructions));
+  }
+  if (!delivered || input.previousPreference !== preference) {
+    return prependT3OrchestrationInstructions(
+      input.prompt,
+      withProvider(
+        t3OrchestrationSystemPrompt(input.hasT3Mcp, input.hasDeviceTools ?? false, input) ??
+          BRIDGET_OFF_INSTRUCTIONS,
+      ),
+    );
+  }
+  if (input.hasT3Mcp && input.hasDeviceTools && !input.deviceInstructionsDelivered) {
+    return prependT3OrchestrationInstructions(
+      input.prompt,
+      withProvider(T3_CODE_DEVICE_TOOL_INSTRUCTIONS),
+    );
+  }
+  return input.hasT3Mcp && providerInstructions
+    ? prependT3OrchestrationInstructions(input.prompt, providerInstructions)
+    : input.prompt;
 }
 
 export function t3OrchestrationSystemPrompt(
   hasT3Mcp: boolean,
-  hasDeviceTools: boolean,
+  deviceOrDelegation: boolean | T3DelegationInstructionState = false,
+  delegationInput: T3DelegationInstructionState = {},
 ): string | undefined {
-  return hasT3Mcp ? orchestrationInstructions(hasDeviceTools) : undefined;
+  const delegation = typeof deviceOrDelegation === "boolean" ? delegationInput : deviceOrDelegation;
+  if (!hasT3Mcp && (delegation.bridgetDelegationPreference ?? "off") === "off") return undefined;
+  const instructions = t3OrchestrationInstructions({ ...delegation, hasT3Mcp });
+  return typeof deviceOrDelegation === "boolean" && deviceOrDelegation && hasT3Mcp
+    ? instructions + "\n" + T3_CODE_DEVICE_TOOL_INSTRUCTIONS + "\n"
+    : instructions;
 }

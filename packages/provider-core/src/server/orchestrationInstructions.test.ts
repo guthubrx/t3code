@@ -7,6 +7,7 @@ import {
   t3AcpPromptWithInstructions,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
+  t3OrchestrationInstructions,
 } from "./orchestrationInstructions.ts";
 
 describe("T3 device instructions", () => {
@@ -61,6 +62,7 @@ describe("T3 device instructions", () => {
         hasT3Mcp: true,
         hasDeviceTools: true,
         orchestrationDelivered: true,
+        previousPreference: "off",
         deviceInstructionsDelivered,
       });
     assert.include(laterRun(false), T3_CODE_DEVICE_TOOL_INSTRUCTIONS);
@@ -96,5 +98,143 @@ describe("T3 device instructions", () => {
       "Again.",
     );
     assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "## T3 Code devices");
+  });
+});
+
+describe("SPEC169 delegation guidance", () => {
+  it("R2 resets unknown persisted policies without inventing missing MCP tools", () => {
+    const prompt = "Resume existing work";
+    const off = t3OrchestrationInstructions({
+      bridgetDelegationPreference: "off",
+      hasT3Mcp: false,
+    });
+    assert.include(off, "preference is off for this turn");
+    assert.notInclude(off, "orchestrator_capabilities");
+    for (const hasT3Mcp of [false, true]) {
+      const resumed = t3OrchestrationPrompt({ prompt, runOrdinal: 8, hasT3Mcp });
+      assert.include(
+        resumed,
+        hasT3Mcp ? T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim() : "preference is off for this turn",
+      );
+      assert.equal(
+        t3OrchestrationPrompt({ prompt: "/compact", runOrdinal: 8, hasT3Mcp }),
+        "/compact",
+      );
+      const acp = t3AcpPromptWithInstructions({
+        prompt,
+        state: { interactionMode: "default", hasT3Mcp },
+      });
+      assert.include(
+        acp,
+        hasT3Mcp ? T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim() : "preference is off for this turn",
+      );
+    }
+  });
+  it("keeps the legacy OFF text byte-identical and removes conflicting ON routes", () => {
+    assert.strictEqual(t3OrchestrationInstructions(), T3_CODE_ORCHESTRATION_INSTRUCTIONS);
+    const preferred = t3OrchestrationInstructions({
+      bridgetDelegationPreference: "prefer",
+      hasBridgetMcp: true,
+    });
+    assert.include(preferred, "bridget_auto_delegate");
+    for (const obsolete of [
+      "Prefer native subagent tools",
+      "Subagents: use your native tool",
+      "`spawn_agent`",
+      "Call `orchestrator_capabilities`",
+      "Every new delegate review",
+      "Follow a running delegate",
+      "Use `delegate_task` with that provider",
+      "For every T3 delegated review round",
+      "you delegate or dedupe",
+      "before reporting that the capability is absent",
+      "acp-mcp-call delegate_task",
+    ])
+      assert.notInclude(preferred, obsolete);
+    for (const retained of [
+      "t3_thread_launch",
+      "create_threads",
+      "schedule_task",
+      "request_secret",
+      "Visuals and preview",
+    ])
+      assert.include(preferred, retained);
+    for (const constraint of [
+      "every unspecified fleet",
+      "explicit human constraint",
+      "expected_base_commit",
+      "parent model",
+      "idempotency key",
+      "original engine",
+    ])
+      assert.include(preferred, constraint);
+    assert.include(preferred, "one bounded tool-catalog discovery attempt");
+    assert.include(preferred, "Never silently fall back");
+  });
+  it("blocks an unavailable or untrusted route without inventing a T3 mount", () => {
+    for (const preference of ["prefer", "blocked"] as const) {
+      const text = t3OrchestrationSystemPrompt(false, { bridgetDelegationPreference: preference });
+      assert.include(text!, "preference: blocked");
+      assert.include(text!, "Stop new delegated work");
+      assert.include(text!, "task_status");
+      assert.include(text!, "task_cancel");
+      assert.notInclude(text!, "The `t3-code` MCP server provides");
+    }
+  });
+  it("reinjects ACP and first-prompt guidance after each policy transition, preserving slash commands", () => {
+    const off = {
+      interactionMode: "default",
+      hasT3Mcp: true,
+      bridgetDelegationPreference: "off",
+    } as const;
+    const on = { ...off, bridgetDelegationPreference: "prefer" } as const;
+    const onMounted = { ...on, hasBridgetMcp: true } as const;
+    assert.include(
+      t3AcpPromptWithInstructions({ prompt: "Continue", state: on, previousState: off }),
+      "preference: blocked",
+    );
+    const mountedPrompt = t3AcpPromptWithInstructions({
+      prompt: "Continue",
+      state: onMounted,
+      previousState: on,
+    });
+    assert.include(mountedPrompt, "preference: prefer");
+    assert.include(mountedPrompt, "bridget_auto_delegate");
+    assert.equal(
+      t3AcpPromptWithInstructions({
+        prompt: "Continue",
+        state: onMounted,
+        previousState: onMounted,
+      }),
+      "Continue",
+    );
+    assert.include(
+      t3AcpPromptWithInstructions({ prompt: "Continue", state: off, previousState: on }),
+      T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
+    );
+    assert.equal(
+      t3AcpPromptWithInstructions({ prompt: "/compact", state: on, previousState: off }),
+      "/compact",
+    );
+    assert.include(
+      t3OrchestrationPrompt({
+        prompt: "Continue",
+        runOrdinal: 2,
+        hasT3Mcp: true,
+        previousPreference: "off",
+        bridgetDelegationPreference: "prefer",
+      }),
+      "preference: blocked",
+    );
+    assert.equal(
+      t3OrchestrationPrompt({
+        prompt: "/model example",
+        runOrdinal: 2,
+        hasT3Mcp: true,
+        previousPreference: "off",
+        bridgetDelegationPreference: "prefer",
+      }),
+      "/model example",
+    );
   });
 });

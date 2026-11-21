@@ -22,6 +22,7 @@ import {
   type SecretReference,
   withIdleCompaction,
 } from "@t3tools/contracts";
+import type { BridgetDelegationPreference } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -264,6 +265,13 @@ export class ServerSettingsService extends Context.Service<
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    /** Read routing guidance and file trust from the same cached disk snapshot. */
+    readonly getBridgetDelegationPreference: Effect.Effect<
+      BridgetDelegationPreference,
+      ServerSettingsError
+    >;
+
+    /** Patch settings and persist. Returns the new full settings object. */
     readonly updateSettings: (
       patch: ServerSettingsPatch,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
@@ -326,6 +334,11 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     start: Effect.void,
     ready: Effect.void,
     getSettings,
+    getBridgetDelegationPreference: getSettings.pipe(
+      Effect.map((settings): BridgetDelegationPreference =>
+        settings.preferBridgetDelegation ? "prefer" : "off",
+      ),
+    ),
     updateSettings: (patch) =>
       updateTestSettings((currentSettings) =>
         Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
@@ -929,7 +942,7 @@ const make = Effect.gen(function* () {
         yield* secretStore.remove(move.from).pipe(Effect.ignore);
       }
     }
-    return { settings: migrated, parseFailure };
+    return { settings: migrated, trusted: settingsFileTrusted, parseFailure };
   });
 
   const settingsCache = yield* Cache.makeWith((_key: typeof cacheKey) => loadSettingsFromDisk, {
@@ -937,6 +950,7 @@ const make = Effect.gen(function* () {
     timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
   });
 
+  const getSettingsSnapshotFromCache = Cache.get(settingsCache, cacheKey);
   const getSettingsFromCache = Cache.get(settingsCache, cacheKey).pipe(
     Effect.map((loaded) => loaded.settings),
   );
@@ -1195,12 +1209,12 @@ const make = Effect.gen(function* () {
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
-        const { settings: current, parseFailure } = yield* reloadSettings;
-        if (Option.isSome(parseFailure)) {
+        const { settings: current, parseFailure, trusted } = yield* reloadSettings;
+        if (!trusted || Option.isSome(parseFailure)) {
           return yield* new ServerSettingsError({
             settingsPath,
             operation: "read-file",
-            cause: parseFailure.value,
+            cause: Option.getOrUndefined(parseFailure),
           });
         }
         // An older client echoes a reference as the redacted marker; restore it before vetting so
@@ -1260,7 +1274,11 @@ const make = Effect.gen(function* () {
             return materializedExit.value;
           }).pipe(Effect.ensuring(invalidateMaterialized)),
         );
-        yield* Cache.set(settingsCache, cacheKey, { settings: next, parseFailure: Option.none() });
+        yield* Cache.set(settingsCache, cacheKey, {
+          settings: next,
+          trusted: true,
+          parseFailure: Option.none(),
+        });
         const resolved = toEffective(materializedNext);
         materialized = { source: next, value: resolved };
         yield* emitChange(next);
@@ -1414,6 +1432,11 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
+    getBridgetDelegationPreference: getSettingsSnapshotFromCache.pipe(
+      Effect.map(({ settings, trusted }): BridgetDelegationPreference =>
+        !trusted ? "blocked" : settings.preferBridgetDelegation ? "prefer" : "off",
+      ),
+    ),
     updateSettings: (patch) =>
       updateAndPersistSettings(patch, (current) =>
         ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(

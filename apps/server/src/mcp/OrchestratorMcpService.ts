@@ -1,5 +1,6 @@
 import {
   CommandId,
+  BridgetSessionIdentity,
   type RunId,
   isProviderAvailable,
   MessageId,
@@ -129,6 +130,8 @@ import {
   threadLinkFor,
 } from "./McpInvocationContext.ts";
 import * as Metrics from "../observability/Metrics.ts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import {
   interactionModeRank,
   resolveInteractionMode,
@@ -174,6 +177,9 @@ type TerminalTaskStatus = Extract<
 >;
 
 export interface OrchestratorMcpServiceShape {
+  readonly sessionIdentity: (
+    scope: McpInvocationScope,
+  ) => Effect.Effect<BridgetSessionIdentity, OrchestratorMcpFailure>;
   readonly capabilities: (
     scope: McpInvocationScope,
     input?: OrchestratorMcpCapabilitiesInput,
@@ -243,6 +249,7 @@ export class OrchestratorMcpService extends Context.Service<
 >()("t3/mcp/OrchestratorMcpService") {}
 
 export const isThreadManagementError = Schema.is(ThreadManagementService.ThreadManagementError);
+const decodeBridgetSessionIdentity = Schema.decodeUnknownEffect(BridgetSessionIdentity);
 
 function failure(code: OrchestratorMcpFailure["code"], message: string): OrchestratorMcpFailure {
   return new OrchestratorMcpFailure({ code, message });
@@ -999,6 +1006,7 @@ function listItemFromShell(
 ): OrchestratorMcpThreadListItem {
   return {
     threadId: shell.id,
+    ...(shell.bridgetTaskRef === undefined ? {} : { bridgetTaskRef: shell.bridgetTaskRef }),
     projectId: shell.projectId,
     title: shell.title,
     link: threadLinkFor(scope, shell.id, shell.title),
@@ -1038,12 +1046,18 @@ function threadDetail(
   const active = ThreadManagementService.latestActiveRun(projection);
   return {
     threadId: projection.thread.id,
+    ...(projection.thread.bridgetTaskRef === undefined
+      ? {}
+      : { bridgetTaskRef: projection.thread.bridgetTaskRef }),
     projectId: projection.thread.projectId,
     title: projection.thread.title,
     link: threadLinkFor(scope, projection.thread.id, projection.thread.title),
     createdBy: projection.thread.createdBy,
     creationSource: projection.thread.creationSource,
-    status: threadStatus(active?.status, latest?.status ?? "idle", shell.pendingBackgroundTasks),
+    status:
+      projection.thread.bridgetTaskRef === undefined
+        ? threadStatus(active?.status, latest?.status ?? "idle", shell.pendingBackgroundTasks)
+        : shell.status,
     latestRunId: latest?.id ?? null,
     activeRunId: active?.id ?? null,
     providerInstanceId: projection.thread.modelSelection.instanceId,
@@ -1314,6 +1328,7 @@ function timelineItemsWithinBudget(
 
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
+  const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
@@ -1386,6 +1401,12 @@ const make = Effect.gen(function* () {
     loadThreadRecords(threadId, fields, {
       runStatuses: ThreadManagementService.ACTIVE_RUN_STATUSES,
     });
+
+  // Une attestation n’a besoin que du fil et de ses exécutions, jamais de son historique.
+  const loadSessionProjection = (threadId: ThreadId) =>
+    threadManagement
+      .getThreadRecords(threadId, ["runs"])
+      .pipe(Effect.mapError(threadManagementFailure));
 
   // A dispatcher thread holds thousands of tasks, each with its full prompt; read only the ones named.
   const loadTasks = (threadId: ThreadId, taskIds: ReadonlyArray<NodeId>) =>
@@ -2719,6 +2740,69 @@ const make = Effect.gen(function* () {
       return { status, secretRef: secretRef.value };
     }),
 
+    sessionIdentity: Effect.fn("OrchestratorMcpService.sessionIdentity")(function* (callerScope) {
+      yield* requireCapability(callerScope);
+      const scope = yield* requireThreadScope(callerScope, "bridget_session");
+      const parent = yield* loadSessionProjection(scope.thread.threadId);
+      if (parent.thread.deletedAt !== null) {
+        return yield* failure("parent_not_active", "The calling thread has been deleted.");
+      }
+      yield* assertLiveCaller(scope, parent);
+      const credential = yield* mcpSessions.read(scope.thread.threadId);
+      const activeRun = ThreadManagementService.latestActiveRun(parent);
+      if (
+        credential === undefined ||
+        activeRun === undefined ||
+        credential.environmentId !== scope.environmentId ||
+        credential.providerSessionId !== scope.thread.providerSessionId ||
+        credential.providerInstanceId !== scope.thread.providerInstanceId
+      ) {
+        return yield* failure(
+          "permission_attestation_unavailable",
+          "The current provider credential does not own this attestation.",
+        );
+      }
+      const fact = yield* Effect.promise(() =>
+        McpProviderSession.readMcpProviderPermissions(credential, activeRun.id, {
+          attemptId: activeRun.activeAttemptId,
+          providerThreadId: activeRun.providerThreadId,
+        }),
+      );
+      // Source verification does I/O. Recheck the live run and credential after it.
+      const current = yield* loadSessionProjection(scope.thread.threadId);
+      yield* assertLiveCaller(scope, current);
+      const currentRun = ThreadManagementService.latestActiveRun(current);
+      if (
+        currentRun?.id !== activeRun.id ||
+        currentRun.activeAttemptId !== activeRun.activeAttemptId ||
+        currentRun.providerThreadId !== activeRun.providerThreadId ||
+        (yield* mcpSessions.read(scope.thread.threadId)) !== credential ||
+        fact.status === "unavailable"
+      ) {
+        return yield* failure(
+          "permission_attestation_unavailable",
+          "The provider permission fact is missing, stale or no longer owned by this run.",
+        );
+      }
+      const identity = {
+        environmentId: scope.environmentId,
+        threadId: scope.thread.threadId,
+        providerSessionId: scope.thread.providerSessionId,
+        providerInstanceId: scope.thread.providerInstanceId,
+      };
+      return yield* decodeBridgetSessionIdentity(
+        fact.status === "absent"
+          ? { version: 1, ...identity }
+          : { version: 2, ...identity, permissions: fact.permissions },
+      ).pipe(
+        Effect.mapError(() =>
+          failure(
+            "permission_attestation_unavailable",
+            "The provider permission fact is unsupported.",
+          ),
+        ),
+      );
+    }),
     capabilities: Effect.fn("OrchestratorMcpService.capabilities")(function* (scope, input = {}) {
       const { parent, limits } = yield* loadCaller(scope, []);
       const cwd = parent === undefined ? undefined : yield* parentWorkspaceCwd(parent);
@@ -3841,6 +3925,7 @@ export const layer: Layer.Layer<
   OrchestratorMcpService,
   never,
   | SecureRandom.SecureRandom
+  | McpProviderSessions.McpProviderSessions
   | ThreadManagementService.ThreadManagementService
   | ThreadLaunchService.ThreadLaunchService
   | GitVcsDriver.GitVcsDriver

@@ -1,3 +1,5 @@
+import * as BridgetTestSessions from "../../bridget/BridgetSessions.testkit.ts";
+import { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import {
   extractCopilotSubagentUpdate,
   makeCopilotSubagentRouting,
@@ -62,6 +64,7 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
@@ -130,7 +133,7 @@ const layerTest = Layer.mergeAll(
   NodeServices.layer,
   NodeCrypto.layer,
   IdAllocator.layer,
-  McpProviderSessions.layer,
+  BridgetTestSessions.layer,
   layerHost,
 );
 // Node spends ~0.5s loading the agent scripts' TypeScript module graph on every spawn;
@@ -1230,6 +1233,156 @@ describe("AcpAdapterV2", () => {
         "terminal output must not reopen a tool the agent completed",
       );
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live.each([false, true])(
+    "SPEC169 refreshes resumed ACP instructions and slash transitions (MCP %s)",
+    (hasT3Mcp) =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+        const instanceId = ProviderInstanceId.make("acp-test-instruction-transitions");
+        const threadId = ThreadId.make("thread-acp-instruction-transitions");
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        if (hasT3Mcp)
+          yield* mcpSessions.set({
+            environmentId: EnvironmentId.make("environment-acp-instruction-transitions"),
+            threadId,
+            providerSessionId: "mcp-session-acp-instruction-transitions",
+            providerInstanceId: instanceId,
+            endpoint: "http://127.0.0.1:43123/mcp",
+            authorizationHeader: "Bearer instruction-transition-token",
+            browserToolsAvailable: false,
+          });
+        yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeMockRuntime({ childProcessSpawner, mockAgentPath, protocolEvents }),
+          },
+          selfInvocation,
+        });
+        const policy = (interactionMode: "default" | "plan") =>
+          ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode,
+            cwd: process.cwd(),
+          });
+        const defaultPolicy = policy("default");
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-instruction-transitions"),
+          modelSelection,
+          runtimePolicy: defaultPolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy: defaultPolicy,
+        });
+        const now = yield* DateTime.now;
+        const runTurn = Effect.fnUntraced(function* (
+          ordinal: number,
+          runtimePolicy: ProviderAdapterV2RuntimePolicy,
+          messageText: string,
+          bridgetDelegationPreference?: "off" | "prefer" | "blocked",
+        ) {
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              now,
+              ordinal,
+              messageText,
+            }),
+            bridgetDelegationPreference,
+          });
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          const methods: Array<string> = [];
+          while (true) {
+            const event = yield* Queue.take(protocolEvents);
+            if (event.direction !== "outgoing") continue;
+            const method = rawProtocolMethod(event);
+            if (method === undefined) continue;
+            methods.push(method);
+            if (method === "session/prompt") {
+              return {
+                methods,
+                prompt: rawProtocolPromptTextBlocks(event)
+                  .map((block) => block.text)
+                  .join("\n"),
+              };
+            }
+          }
+        });
+
+        const command = yield* runTurn(10, defaultPolicy, "/compact");
+        assert.isTrue(command.prompt.startsWith("/compact"));
+        assert.notInclude(command.prompt, "<t3_code_instructions>");
+        const firstDefault = yield* runTurn(11, defaultPolicy, "First default request.");
+        assert.include(firstDefault.prompt, "T3 Code interaction mode: Default");
+        if (hasT3Mcp) {
+          assert.include(firstDefault.prompt, "T3 Code browser");
+          assert.include(firstDefault.prompt, "T3 Code orchestration");
+        } else {
+          assert.include(firstDefault.prompt, "preference is off for this turn");
+          assert.notInclude(firstDefault.prompt, "orchestrator_capabilities");
+        }
+        assert.notInclude(
+          firstDefault.methods,
+          "session/set_config_option",
+          "Build should preserve the agent's advertised mode default",
+        );
+        assert.include(
+          (yield* runTurn(12, defaultPolicy, "Second default request.")).prompt,
+          "Second default request.",
+        );
+
+        const planPolicy = policy("plan");
+        const firstPlan = yield* runTurn(13, planPolicy, "Plan this change.");
+        assert.include(firstPlan.prompt, "T3 Code interaction mode: Plan");
+        assert.include(firstPlan.methods, "session/set_config_option");
+        assert.include(
+          (yield* runTurn(14, planPolicy, "Continue planning.")).prompt,
+          "Continue planning.",
+        );
+        const restoredBuild = yield* runTurn(15, defaultPolicy, "Implement the change.");
+        assert.include(restoredBuild.prompt, "T3 Code interaction mode: Default");
+        assert.include(
+          restoredBuild.methods,
+          "session/set_config_option",
+          "Build should restore the native mode that T3 temporarily replaced for Plan",
+        );
+        const preferred = yield* runTurn(16, defaultPolicy, "Review next.", "prefer");
+        assert.include(preferred.prompt, "preference: blocked");
+        assert.notInclude(preferred.prompt, "Subagents: use your native tool");
+        const offCommand = yield* runTurn(17, defaultPolicy, "/compact", "off");
+        assert.isTrue(offCommand.prompt.startsWith("/compact"));
+        assert.notInclude(offCommand.prompt, "<t3_code_instructions>");
+        const restoredOff = yield* runTurn(18, defaultPolicy, "Continue normally.", "off");
+        assert.include(
+          restoredOff.prompt,
+          hasT3Mcp ? "Subagents: use your native tool" : "preference is off for this turn",
+        );
+        assert.notInclude(restoredOff.prompt, "preference: blocked");
+        assert.notInclude(
+          (yield* runTurn(19, defaultPolicy, "No repeated wrapper.", "off")).prompt,
+          "<t3_code_instructions>",
+        );
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
   it.live("reports per-turn usage unavailable on a continuation turn that never prompts", () =>
@@ -12302,6 +12455,195 @@ describe("AcpAdapterV2", () => {
         { nativeId: "call-monitor-no-cmd", status: "completed", input: "" },
       ]);
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "preserves Bridget permission attestation across mid-turn steerWithPrompt and turn 2 with unchanged instructions",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("antigravity");
+        const threadId = ThreadId.make("thread-acp-bridget-perm-lifetime");
+        const providerSessionId = ProviderSessionId.make("provider-session-acp-bridget-perm");
+        const modelSelection: ModelSelection = { instanceId, model: "default" };
+        const runtimePolicy = ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const prompt1Started = yield* Deferred.make<void>();
+        const prompt1Gate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+        const steerStarted = yield* Deferred.make<void>();
+        const steerGate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+        const prompt2Started = yield* Deferred.make<void>();
+        const prompt2Gate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+        let promptCall = 0;
+
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const mockAgentPath = yield* bundledMockAgentPath;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          resolveExtraMcpServers: () => Effect.succeed({ servers: [], hasBridgetMcp: true }),
+          flavor: {
+            driver: ProviderDriverKind.make("antigravity"),
+            capabilities: AcpProviderCapabilitiesV2,
+            steersWithPrompt: () => true,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                prompt: (_input, options) => {
+                  promptCall += 1;
+                  const call = promptCall;
+                  return Effect.gen(function* () {
+                    if (options?.dispatched) yield* Deferred.succeed(options.dispatched, undefined);
+                    if (call === 1) {
+                      yield* Deferred.succeed(prompt1Started, undefined);
+                      if (options?.released) {
+                        return yield* Effect.raceFirst(
+                          Deferred.await(prompt1Gate),
+                          Deferred.await(options.released).pipe(
+                            Effect.as({
+                              stopReason: "end_turn",
+                            } satisfies EffectAcpSchema.PromptResponse),
+                          ),
+                        );
+                      }
+                      return yield* Deferred.await(prompt1Gate);
+                    }
+                    if (call === 2) {
+                      yield* Deferred.succeed(steerStarted, undefined);
+                      return yield* Deferred.await(steerGate);
+                    }
+                    yield* Deferred.succeed(prompt2Started, undefined);
+                    return yield* Deferred.await(prompt2Gate);
+                  });
+                },
+              }),
+            }),
+          },
+        });
+
+        const credential: McpProviderSession.McpProviderSessionConfig = {
+          environmentId: EnvironmentId.make("env-acp-perm"),
+          threadId,
+          providerSessionId,
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer acp-perm-token",
+          browserToolsAvailable: false,
+        };
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* mcpSessions.set(credential);
+        yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
+
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) => Queue.offer(events, event)),
+          Effect.forkScoped,
+        );
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const turn1 = makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now,
+          messageText: "First turn",
+          ordinal: 1,
+        });
+        yield* runtime.startTurn(turn1);
+        yield* Deferred.await(prompt1Started);
+
+        const turn1Binding = { attemptId: turn1.attemptId, providerThreadId: providerThread.id };
+        const turn1BeforeSteer = yield* Effect.promise(() =>
+          McpProviderSession.readMcpProviderPermissions(credential, turn1.runId, turn1Binding),
+        );
+        assert.equal(turn1BeforeSteer.status, "valid");
+
+        // Find the running providerTurnId to steer the active turn.
+        let runningTurnId: OrchestrationV2ProviderThread["id"] | string | undefined;
+        while (runningTurnId === undefined) {
+          const event = yield* Queue.take(events);
+          if (event.type === "provider_turn.updated" && event.providerTurn.status === "running") {
+            runningTurnId = event.providerTurn.id;
+          }
+        }
+        yield* runtime.steerTurn({
+          threadId,
+          runId: turn1.runId,
+          providerThread,
+          providerTurnId:
+            runningTurnId as ProviderAdapter.ProviderAdapterV2SteerInput["providerTurnId"],
+          message: {
+            ...turn1.message,
+            text: "Mid-turn user message",
+          },
+        });
+        yield* Deferred.await(steerStarted);
+        // Yield so the superseded first followPrompt fiber finishes completely.
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+
+        const turn1AfterSteer = yield* Effect.promise(() =>
+          McpProviderSession.readMcpProviderPermissions(credential, turn1.runId, turn1Binding),
+        );
+        assert.equal(
+          turn1AfterSteer.status,
+          "valid",
+          "mid-turn steerWithPrompt must keep the active run permission fact valid",
+        );
+
+        yield* Deferred.succeed(steerGate, { stopReason: "end_turn" });
+        while (true) {
+          const event = yield* Queue.take(events);
+          if (event.type === "turn.terminal") break;
+        }
+        const turn1AfterFinalize = yield* Effect.promise(() =>
+          McpProviderSession.readMcpProviderPermissions(credential, turn1.runId, turn1Binding),
+        );
+        assert.equal(turn1AfterFinalize.status, "unavailable");
+
+        // Turn 2 with identical runtime policy / delegation preference (text === messageText).
+        const turn2 = makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now,
+          messageText: "Second turn with unchanged instructions",
+          ordinal: 2,
+        });
+        yield* runtime.startTurn(turn2);
+        yield* Deferred.await(prompt2Started);
+
+        const turn2Binding = { attemptId: turn2.attemptId, providerThreadId: providerThread.id };
+        const turn2Active = yield* Effect.promise(() =>
+          McpProviderSession.readMcpProviderPermissions(credential, turn2.runId, turn2Binding),
+        );
+        assert.equal(
+          turn2Active.status,
+          "valid",
+          "turn 2 with unchanged instructions must still publish a valid permission fact",
+        );
+        yield* Deferred.succeed(prompt2Gate, { stopReason: "end_turn" });
+        while (true) {
+          const event = yield* Queue.take(events);
+          if (event.type === "turn.terminal") break;
+        }
+      }).pipe(Effect.provide(layerTest)),
   );
 });
 

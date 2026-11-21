@@ -1,3 +1,5 @@
+import * as NodePath from "@effect/platform-node/NodePath";
+import { prepareCodexBridgetMcp } from "../../provider/Drivers/CodexMcp.ts";
 import { pipe } from "effect/Function";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
@@ -817,6 +819,8 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly modelSelection: ModelSelection;
     readonly hasT3Mcp?: boolean;
+    readonly bridgetDelegationPreference?: ProviderAdapter.ProviderAdapterV2TurnInput["bridgetDelegationPreference"];
+    readonly hasBridgetMcp?: boolean;
     readonly browserToolsAvailable?: boolean;
     readonly deviceToolsAvailable?: boolean;
     /** ChatGPT token sharing does not accept service tiers. */
@@ -870,28 +874,27 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
         { kind: "untrusted" as const, value: entry.text },
       ]),
     );
-    const t3Context =
+    const t3Context = buildCodexAdditionalContext(
+      { model: input.modelSelection.model, reasoningEffort: effort ?? undefined },
       input.hasT3Mcp === true
-        ? buildCodexAdditionalContext(
-            { model: input.modelSelection.model, reasoningEffort: effort ?? undefined },
-            {
-              browser: input.browserToolsAvailable ?? true,
-              device: input.deviceToolsAvailable ?? false,
-            },
-          )
-        : undefined;
+        ? {
+            browser: input.browserToolsAvailable ?? true,
+            device: input.deviceToolsAvailable ?? false,
+          }
+        : false,
+      {
+        bridgetDelegationPreference: input.bridgetDelegationPreference,
+        hasBridgetMcp: input.hasBridgetMcp ?? false,
+        hasT3Mcp: input.hasT3Mcp === true,
+      },
+    );
     // Its own entry, so the folder list reaches the model without T3 Code's MCP tools too.
     const workspaceInstructions = buildWorkspaceInstructions(input.runtimePolicy);
     const workspaceContext =
       workspaceInstructions === ""
         ? undefined
         : { t3_code_workspace: { kind: "application" as const, value: workspaceInstructions } };
-    const additionalContext =
-      t3Context === undefined &&
-      workspaceContext === undefined &&
-      Object.keys(appContext).length === 0
-        ? undefined
-        : { ...t3Context, ...workspaceContext, ...appContext };
+    const additionalContext = { ...t3Context, ...workspaceContext, ...appContext };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
       input: input.codexInput,
@@ -1572,8 +1575,9 @@ function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {
     .map(([name]) => name);
 }
 
-function codexThreadRuntimeParams(input: {
+export function codexThreadRuntimeParams(input: {
   readonly threadId: ThreadId | null;
+  readonly bridgetMcpServer?: Schema.Json;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly stdioMcpServers?: ReadonlyArray<string>;
   readonly modelSelection?: { readonly model: string };
@@ -1613,6 +1617,9 @@ function codexThreadRuntimeParams(input: {
       ...(t3Server === undefined
         ? {}
         : {
+            ...(input.bridgetMcpServer === undefined
+              ? {}
+              : { "mcp_servers.bridget": input.bridgetMcpServer }),
             // Override only T3's servers so launch-argument MCP servers survive.
             "mcp_servers.t3-code": { ...t3Server, disabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS },
             // Code Mode runs a blocking wait or delegate wait as a nested call, and the model
@@ -1824,6 +1831,7 @@ function redactCodexProtocolValue(value: unknown): unknown {
 function isSensitiveCodexProtocolKey(key: string): boolean {
   const normalized = key.replace(/[^a-z0-9]/gi, "").toLowerCase();
   return (
+    normalized === "bridgett3mcpendpoint" ||
     normalized.endsWith("authorization") ||
     normalized.endsWith("apikey") ||
     normalized.endsWith("token") ||
@@ -1989,8 +1997,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
   adapterOptions: CodexAdapterV2Options,
 ) {
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
-  const readMcpSession = (threadId: ThreadId | null) =>
-    threadId === null ? Effect.undefined : mcpSessions.read(threadId);
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
   const continuationRequests = adapterOptions.continuationRequests;
 
@@ -2138,24 +2144,73 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             yield* Ref.set(initialized, true);
           }),
         );
+        const bridgetCredentialsByThread = new Map<
+          ThreadId,
+          {
+            readonly credential: McpProviderSession.McpProviderSessionConfig | null;
+            readonly mounted: boolean;
+          }
+        >();
+        const currentMcpSession = Effect.fn("currentMcpSession")(function* (threadId: ThreadId) {
+          const current = yield* mcpSessions.read(threadId);
+          return current?.providerInstanceId === adapterOptions.instanceId ? current : undefined;
+        });
+        const threadRuntimeParams = Effect.fn("threadRuntimeParams")(function* (
+          params: Omit<
+            Parameters<typeof codexThreadRuntimeParams>[0],
+            "mcpSession" | "threadId" | "stdioMcpServers"
+          > & { readonly threadId: ThreadId | null },
+        ) {
+          yield* ensureInitialized;
+          const session =
+            params.threadId == null ? undefined : yield* currentMcpSession(params.threadId);
+          const cwd = params.runtimePolicy?.cwd ?? input.runtimePolicy.cwd;
+          // Read per thread once and reuse the response for both stdio server discovery and Bridget MCP.
+          const configResponse = yield* client
+            .request("config/read", {
+              ...(cwd == null ? {} : { cwd }),
+              includeLayers: false,
+            })
+            .pipe(
+              Effect.catch(() =>
+                Effect.logDebug("Codex config read failed.").pipe(Effect.as(undefined)),
+              ),
+            );
+          const stdioMcpServers =
+            configResponse === undefined
+              ? []
+              : codexStdioMcpServerNames(configResponse.config.mcp_servers);
+          const bridgetMcpServer = yield* prepareCodexBridgetMcp({
+            session,
+            environment: resolvedRuntime?.environment ?? adapterOptions.environment,
+            readConfig: () =>
+              configResponse === undefined
+                ? Effect.fail("unavailable" as const)
+                : Effect.succeed(configResponse),
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provide(NodePath.layer),
+          );
+          // A rotation during policy lookup invalidates this candidate's private mount.
+          const stillCurrent =
+            params.threadId != null && (yield* currentMcpSession(params.threadId)) === session;
+          if (params.threadId != null) {
+            if (stillCurrent)
+              bridgetCredentialsByThread.set(params.threadId, {
+                credential: session ?? null,
+                mounted: bridgetMcpServer !== undefined,
+              });
+            else bridgetCredentialsByThread.delete(params.threadId);
+          }
+          return codexThreadRuntimeParams({
+            ...params,
+            stdioMcpServers,
+            mcpSession: stillCurrent ? session : undefined,
+            ...(stillCurrent && bridgetMcpServer ? { bridgetMcpServer } : {}),
+          });
+        });
         // A failed open is discarded, so the next turn spawns the updated binary.
         if (adapterOptions.compatibility !== undefined) yield* ensureInitialized;
-        // Read per thread: a workspace's project config can add its own servers.
-        const readStdioMcpServers = (cwd: string | null | undefined) =>
-          ensureInitialized.pipe(
-            Effect.andThen(
-              client.request("config/read", {
-                ...(cwd == null ? {} : { cwd }),
-                includeLayers: false,
-              }),
-            ),
-            Effect.map((response) => codexStdioMcpServerNames(response.config.mcp_servers)),
-            Effect.catch(() =>
-              Effect.logDebug("Codex config read failed.").pipe(
-                Effect.as<ReadonlyArray<string>>([]),
-              ),
-            ),
-          );
         const now = yield* DateTime.now;
         const session = providerSession({
           providerSessionId: input.providerSessionId,
@@ -2188,6 +2243,28 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const mcpStartupFailures = new Map<string, Map<string, CodexMcpStartupFailure>>();
         // By server name: the shared app-server signs a server in for every thread at once.
         const mcpSignIns = new Map<string, CodexMcpSignIn>();
+        const bridgetPermissionOwners = new Map<
+          ProviderAdapter.ProviderAdapterV2TurnInput,
+          { owner: McpProviderSession.McpProviderSessionConfig; revision: number }
+        >();
+        const retireBridgetPermissions = (
+          turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+        ) => {
+          const fact = bridgetPermissionOwners.get(turnInput);
+          if (fact !== undefined)
+            McpProviderSession.invalidateMcpProviderPermissions(
+              fact.owner,
+              turnInput.runId,
+              fact.revision,
+            );
+          bridgetPermissionOwners.delete(turnInput);
+        };
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            for (const turnInput of bridgetPermissionOwners.keys())
+              retireBridgetPermissions(turnInput);
+          }),
+        );
         const turnTokenUsageByThread = new Map<string, CodexTurnTokenUsageState>();
         const usageStateForThread = (nativeThreadId: string) => {
           let state = turnTokenUsageByThread.get(nativeThreadId);
@@ -5235,6 +5312,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 nativeTurnId: payload.turn.id,
                 startedAt: codexTimestamp(payload.turn.startedAt),
               });
+              // Native goal turns share one run and its exact effective policy.
+              // Transfer retirement ownership to the continuation, without a new grant.
+              const permissionOwner = bridgetPermissionOwners.get(goalHold.context.input);
+              if (permissionOwner !== undefined) {
+                bridgetPermissionOwners.delete(goalHold.context.input);
+                bridgetPermissionOwners.set(next.input, permissionOwner);
+              }
               const goalRun = continuedRuns.get(goalHold.context.providerTurnId) ?? [
                 goalHold.context,
               ];
@@ -6571,6 +6655,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           context: ActiveCodexTurnContext,
           event: CodexRootTerminalEvent,
         ) {
+          retireBridgetPermissions(context.input);
           const current =
             event.status === "failed" && event.failure.class === "usage_limit"
               ? {
@@ -6971,6 +7056,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 (goalsByNativeThread.get(nativeThreadId)?.status === "active" ||
                   (activation !== undefined && !activation.stopped));
               const executedModel = reportedTurnModel(nativeThreadId ?? "", input.nativeTurnId);
+              if (input.context.subagent === null && !holdsForGoal)
+                retireBridgetPermissions(input.context.input);
               const completedTurn: OrchestrationV2ProviderTurn = {
                 id: input.context.providerTurnId,
                 providerThreadId: input.context.providerThread.id,
@@ -7635,40 +7722,98 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         // Codex refuses to resume a session archived elsewhere until it is unarchived, and
         // one it is still unloading after thread/unsubscribe until it emits thread/closed.
-        const resumeNativeThread = Effect.fn("CodexAdapterV2.resumeNativeThread")(function* (
-          threadId: string,
-          params: Record<string, unknown>,
-        ) {
-          const resume = client.raw.request("thread/resume", { threadId, ...params });
-          return yield* resume.pipe(
-            Effect.catchTags({
-              CodexAppServerRequestError: (cause) => {
-                if (/\bsession \S+ is archived\b|\bcodex unarchive\b/i.test(cause.errorMessage)) {
-                  return client.raw
-                    .request("thread/unarchive", { threadId })
-                    .pipe(Effect.andThen(resume));
-                }
-                if (/\bthread \S+ is closing\b/i.test(cause.errorMessage)) {
-                  const closing = threadClosings.get(threadId);
-                  return (
-                    closing === undefined
-                      ? Effect.void
-                      : Deferred.await(closing).pipe(Effect.timeoutOption("10 seconds"))
-                  ).pipe(Effect.andThen(resume));
-                }
-                return Effect.fail(cause);
-              },
-            }),
-          );
-        });
+        const resumeNativeThread = Effect.fn("CodexAdapterV2.resumeNativeThread")(
+          function* (input: {
+            readonly providerThread: OrchestrationV2ProviderThread;
+            readonly threadId: ThreadId | null;
+            readonly modelSelection?: ModelSelection;
+            readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+          }) {
+            const nativeThreadId = yield* getNativeThreadId(input.providerThread);
+            // excludeTurns is not in the generated request schema yet.
+            const resume = client.raw.request("thread/resume", {
+              threadId: nativeThreadId,
+              excludeTurns: true,
+              ...(yield* threadRuntimeParams({
+                threadId: input.threadId,
+                ...(input.modelSelection === undefined
+                  ? {}
+                  : { modelSelection: input.modelSelection }),
+                ...(input.runtimePolicy === undefined
+                  ? {}
+                  : { runtimePolicy: input.runtimePolicy }),
+              })),
+            });
+            return yield* ensureInitialized.pipe(
+              Effect.andThen(
+                resume.pipe(
+                  Effect.catchTags({
+                    CodexAppServerRequestError: (cause) => {
+                      if (
+                        /\bsession \S+ is archived\b|\bcodex unarchive\b/i.test(cause.errorMessage)
+                      ) {
+                        // Keep the session's history without decoding the unarchive response.
+                        return client.raw
+                          .request("thread/unarchive", { threadId: nativeThreadId })
+                          .pipe(Effect.andThen(resume));
+                      }
+                      if (/\bthread \S+ is closing\b/i.test(cause.errorMessage)) {
+                        const closing = threadClosings.get(nativeThreadId);
+                        return (
+                          closing === undefined
+                            ? Effect.void
+                            : Deferred.await(closing).pipe(Effect.timeoutOption("10 seconds"))
+                        ).pipe(Effect.andThen(resume));
+                      }
+                      return Effect.fail(cause);
+                    },
+                  }),
+                ),
+              ),
+              Effect.flatMap(decodeCodexResumeMetadata),
+            );
+          },
+        );
+
+        const ensureCurrentBridgetCredential = Effect.fn("ensureCurrentBridgetCredential")(
+          function* (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) {
+            for (let attempt = 0; attempt < 2; attempt++) {
+              const current = yield* currentMcpSession(turnInput.threadId);
+              if (
+                bridgetCredentialsByThread.has(turnInput.threadId) &&
+                bridgetCredentialsByThread.get(turnInput.threadId)?.credential === (current ?? null)
+              )
+                return current;
+              yield* resumeNativeThread({
+                providerThread: turnInput.providerThread,
+                threadId: turnInput.threadId,
+                modelSelection: turnInput.modelSelection,
+                runtimePolicy: turnInput.runtimePolicy,
+              });
+            }
+            const current = yield* currentMcpSession(turnInput.threadId);
+            if (
+              bridgetCredentialsByThread.has(turnInput.threadId) &&
+              bridgetCredentialsByThread.get(turnInput.threadId)?.credential === (current ?? null)
+            )
+              return current;
+            return yield* toProtocolError(
+              "Bridget identity changed while remounting the native Codex thread.",
+            );
+          },
+        );
 
         const startNativeTurn = Effect.fn("CodexAdapterV2.startNativeTurn")(
           function* (
             turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
             codexInput: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput>,
+            ensuredMcpSession?: McpProviderSession.McpProviderSessionConfig,
           ) {
             const threadId = yield* getNativeThreadId(turnInput.providerThread);
-            const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+            const mcpSession =
+              ensuredMcpSession !== undefined
+                ? ensuredMcpSession
+                : yield* ensureCurrentBridgetCredential(turnInput);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
             const configuredReasoningSummary = yield* client
               .request("config/read", { cwd: turnInput.runtimePolicy.cwd, includeLayers: false })
@@ -7685,6 +7830,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               runtimePolicy: turnInput.runtimePolicy,
               modelSelection: turnInput.modelSelection,
               hasT3Mcp: mcpSession !== undefined,
+              bridgetDelegationPreference: turnInput.bridgetDelegationPreference,
+              hasBridgetMcp: bridgetCredentialsByThread.get(turnInput.threadId)?.mounted === true,
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
               omitServiceTier: adapterOptions.resolveRuntime !== undefined,
@@ -7703,6 +7850,36 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               else next.delete(threadId);
               return next;
             });
+            if (
+              mcpSession !== undefined &&
+              bridgetCredentialsByThread.get(turnInput.threadId)?.credential === mcpSession
+            ) {
+              const revision = McpProviderSession.publishMcpProviderPermissions(
+                mcpSession,
+                {
+                  version: 1,
+                  source: "provider_turn",
+                  run_id: turnInput.runId,
+                  provider_session_id: mcpSession.providerSessionId,
+                  provider_instance_id: mcpSession.providerInstanceId,
+                  driver: "codex_app_server",
+                  cwd: turnStartParams.cwd ?? "",
+                  runtime_mode: turnInput.runtimePolicy.runtimeMode,
+                  interaction_mode: turnInput.runtimePolicy.interactionMode,
+                  provider_policy: {
+                    kind: "codex",
+                    approval_policy: turnStartParams.approvalPolicy!,
+                    approvals_reviewer: turnStartParams.approvalsReviewer!,
+                    sandbox_policy: turnStartParams.sandboxPolicy!,
+                  },
+                },
+                { attemptId: turnInput.attemptId, providerThreadId: turnInput.providerThread.id },
+              );
+              if (revision !== undefined)
+                bridgetPermissionOwners.set(turnInput, { owner: mcpSession, revision });
+            } else if (mcpSession !== undefined) {
+              McpProviderSession.invalidateMcpProviderPermissions(mcpSession, turnInput.runId);
+            }
             // Completion can remove the old context while turn/start is in flight.
             const previousTurns = new Map([
               ...(yield* Ref.get(settledTurns)),
@@ -7733,6 +7910,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           },
           (effect, turnInput) =>
             effect.pipe(
+              Effect.onError(() => Effect.sync(() => retireBridgetPermissions(turnInput))),
               Effect.ensuring(
                 Effect.flatMap(getNativeThreadId(turnInput.providerThread), (threadId) =>
                   Ref.update(pendingRootTurns, (current) => {
@@ -7757,8 +7935,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           const activation = { stopped: false };
           goalActivations.set(threadId, activation);
           yield* Effect.gen(function* () {
+            const mcpSession = yield* ensureCurrentBridgetCredential(turnInput);
             yield* applyThreadName(threadId, turnInput.appThread.title);
-            yield* startNativeTurn(turnInput, yield* codexInput);
+            yield* startNativeTurn(turnInput, yield* codexInput, mcpSession);
             if (activation.stopped) return;
             const { goal } = yield* client.request("thread/goal/set", {
               threadId,
@@ -7895,27 +8074,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // and loads that workspace's project MCP servers.
         const withLoadedThread = <A, E, R>(
           providerThread: OrchestrationV2ProviderThread,
-          threadId: string,
+          _threadId: string,
           request: Effect.Effect<A, E, R>,
         ) =>
           request.pipe(
             Effect.catchIf(isCodexThreadNotFoundError, () =>
-              Effect.all([
-                readMcpSession(providerThread.appThreadId),
-                readStdioMcpServers(undefined),
-              ]).pipe(
-                Effect.flatMap(([mcpSession, stdioMcpServers]) =>
-                  resumeNativeThread(threadId, {
-                    excludeTurns: true,
-                    ...codexThreadRuntimeParams({
-                      threadId: providerThread.appThreadId,
-                      mcpSession,
-                      stdioMcpServers,
-                    }),
-                  }),
-                ),
-                Effect.andThen(request),
-              ),
+              resumeNativeThread({
+                providerThread,
+                threadId: providerThread.appThreadId,
+              }).pipe(Effect.andThen(request)),
             ),
           );
         const mcpApps: ProviderAdapter.ProviderAdapterV2McpApps = {
@@ -8077,20 +8244,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ensureThread: (threadInput) =>
             ensureInitialized.pipe(
               Effect.andThen(
-                Effect.all([
-                  mcpSessions.read(threadInput.threadId),
-                  readStdioMcpServers(threadInput.runtimePolicy.cwd),
-                ]),
+                threadRuntimeParams({
+                  threadId: threadInput.threadId,
+                  modelSelection: threadInput.modelSelection,
+                  runtimePolicy: threadInput.runtimePolicy,
+                }),
               ),
-              Effect.flatMap(([mcpSession, stdioMcpServers]) =>
+              Effect.flatMap((params) =>
                 client.request("thread/start", {
-                  ...codexThreadRuntimeParams({
-                    threadId: threadInput.threadId,
-                    mcpSession,
-                    stdioMcpServers,
-                    modelSelection: threadInput.modelSelection,
-                    runtimePolicy: threadInput.runtimePolicy,
-                  }),
+                  ...params,
                   // Codex tags the child's MCP calls with thread_source "subagent".
                   ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
                     ? { threadSource: "subagent" }
@@ -8119,28 +8281,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           resumeThread: Effect.fn("CodexAdapterV2.resumeThread")(
             function* (threadInput) {
               const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread);
-              const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
-              const resume = resumeNativeThread(nativeThreadId, {
-                excludeTurns: true,
-                ...codexThreadRuntimeParams({
-                  threadId: appThreadId,
-                  mcpSession: yield* readMcpSession(appThreadId),
-                  stdioMcpServers: yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd),
-                  ...(threadInput.modelSelection === undefined
-                    ? {}
-                    : { modelSelection: threadInput.modelSelection }),
-                  ...(threadInput.runtimePolicy === undefined
-                    ? {}
-                    : { runtimePolicy: threadInput.runtimePolicy }),
-                }),
-              });
               // Codex resumes an active goal's turns right after the response; own them before it.
               const previousRoot = rootProviderThreads.get(nativeThreadId);
               rootProviderThreads.set(nativeThreadId, threadInput.providerThread);
               goalUpdatesHeld.add(nativeThreadId);
-              const response = yield* ensureInitialized.pipe(
-                Effect.andThen(resume),
-                Effect.flatMap(decodeCodexResumeMetadata),
+              const response = yield* resumeNativeThread({
+                providerThread: threadInput.providerThread,
+                threadId: threadInput.threadId ?? threadInput.providerThread.appThreadId,
+                ...(threadInput.modelSelection === undefined
+                  ? {}
+                  : { modelSelection: threadInput.modelSelection }),
+                ...(threadInput.runtimePolicy === undefined
+                  ? {}
+                  : { runtimePolicy: threadInput.runtimePolicy }),
+              }).pipe(
                 // Stay registered: a lost or undecodable response may still have resumed the thread.
                 Effect.onError(() =>
                   Effect.suspend(() => {
@@ -8260,6 +8414,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ) {
                 return yield* activateGoal(turnInput, nativeThreadId, toCodexInput(turnInput));
               }
+              const mcpSession = yield* ensureCurrentBridgetCredential(turnInput);
               // Not in startNativeTurn: a capacity retry would replay its captured, possibly stale title.
               if (nativeThreadId != null) {
                 yield* applyThreadName(nativeThreadId, turnInput.appThread.title);
@@ -8267,6 +8422,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               yield* startNativeTurn(
                 turnInput,
                 !continuation ? yield* toCodexInput(turnInput) : [],
+                mcpSession,
               );
             }).pipe(
               Effect.mapError(
@@ -9132,13 +9288,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               // thread/revert requires the thread loaded in this app-server; resume after restart or idle release.
               // Like withLoadedThread, resume with the thread's saved model and cwd, not the session's.
               if (!loaded) {
-                yield* resumeNativeThread(threadId, {
-                  excludeTurns: true,
-                  ...codexThreadRuntimeParams({
-                    threadId: threadInput.providerThread.appThreadId,
-                    mcpSession: yield* readMcpSession(threadInput.providerThread.appThreadId),
-                    stdioMcpServers: yield* readStdioMcpServers(undefined),
-                  }),
+                yield* resumeNativeThread({
+                  providerThread: threadInput.providerThread,
+                  threadId: threadInput.providerThread.appThreadId,
+                  modelSelection: input.modelSelection,
+                  runtimePolicy: input.runtimePolicy,
                 });
               }
               const response = yield* ensureInitialized.pipe(
@@ -9183,17 +9337,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 threadId,
                 excludeTurns: true,
                 ...(boundary.lastTurnId === undefined ? {} : { lastTurnId: boundary.lastTurnId }),
-                ...codexThreadRuntimeParams({
+                ...(yield* threadRuntimeParams({
                   threadId: threadInput.targetThreadId,
-                  mcpSession: yield* mcpSessions.read(threadInput.targetThreadId),
-                  stdioMcpServers: yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd),
                   ...(threadInput.modelSelection === undefined
                     ? {}
                     : { modelSelection: threadInput.modelSelection }),
                   ...(threadInput.runtimePolicy === undefined
                     ? {}
                     : { runtimePolicy: threadInput.runtimePolicy }),
-                }),
+                })),
               });
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(

@@ -216,8 +216,11 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
     resume = false,
     turnKey = suffix,
     continuation?: { model?: string },
+    bridgetDelegationPreference?: ProviderAdapter.BridgetDelegationPreference,
+    ordinal = 1,
   ) =>
     runtime.startTurn({
+      ...(bridgetDelegationPreference === undefined ? {} : { bridgetDelegationPreference }),
       appThread: {
         id: threadId,
         projectId: ProjectId.make(`project-opencode-${suffix}`),
@@ -242,10 +245,12 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
         deletedAt: null,
       },
       threadId,
-      runId: RunId.make(`run-opencode-${turnKey}`),
-      runOrdinal: 1,
-      providerTurnOrdinal: 1,
-      attemptId: RunAttemptId.make(`attempt-opencode-${turnKey}`),
+      runId: RunId.make(`run-opencode-${turnKey}${ordinal === 1 ? "" : `-${ordinal}`}`),
+      runOrdinal: ordinal,
+      providerTurnOrdinal: ordinal,
+      attemptId: RunAttemptId.make(
+        `attempt-opencode-${turnKey}${ordinal === 1 ? "" : `-${ordinal}`}`,
+      ),
       rootNodeId: NodeId.make(`node-opencode-${turnKey}`),
       providerThread: startProviderThread,
       ...(resume ? { resume: true as const } : {}),
@@ -272,6 +277,71 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
 });
 
 describe("OpenCodeAdapterV2", () => {
+  it.effect("SPEC169 refreshes system policy on each reused OpenCode 1 turn", () =>
+    Effect.gen(function* () {
+      const nativeEvents = asyncEventStream();
+      const systems: Array<string> = [];
+      let promptId = "";
+      const harness = yield* makeOpenCodeRuntimeHarness("policy169", "root", {
+        event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+        session: {
+          create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+          promptAsync: async (input: { messageID: string; system?: string }) => {
+            promptId = input.messageID;
+            systems.push(input.system ?? "");
+            return { data: true };
+          },
+          abort: async () => ({ data: true }),
+          children: async () => ({ data: [] }),
+        },
+      });
+      let ordinal = 0;
+      for (const preference of ["prefer", "off", "prefer"] as const) {
+        ordinal += 1;
+        yield* harness.startTurn(
+          "Review",
+          harness.providerThread,
+          harness.policy,
+          false,
+          "policy169",
+          undefined,
+          preference,
+          ordinal,
+        );
+        const terminal = yield* harness.runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root",
+              info: { id: promptId, role: "user", time: { created: 1 } },
+            },
+          }),
+        );
+        for (const type of ["busy", "idle"]) {
+          yield* Effect.promise(() =>
+            nativeEvents.push({
+              type: "session.status",
+              properties: { sessionID: "root", status: { type } },
+            }),
+          );
+        }
+        yield* Fiber.join(terminal);
+      }
+      assert.include(systems[0]!, "preference: blocked");
+      assert.notInclude(systems[0]!, "Prefer native subagent tools");
+      assert.notInclude(systems[1]!, "preference:");
+      assert.equal(systems[2], systems[0]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+    ),
+  );
+
   it.effect("cleans abandoned native descendants before registering their root thread", () =>
     Effect.gen(function* () {
       const aborted: string[] = [];

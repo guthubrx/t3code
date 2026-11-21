@@ -437,8 +437,12 @@ export const awaitAtomResult = <A, E>(
 ): Effect.Effect<A, E> =>
   Effect.scoped(
     Effect.gen(function* () {
+      const key = Atom.isSerializable(atom) ? atom[Atom.SerializableTypeId].key : atom;
+      const node = registry.getNodes().get(key);
+      const cached: AsyncResult.AsyncResult<A, E> | undefined =
+        node?.currentState() === "valid" ? node.value() : undefined;
       yield* AtomRegistry.mount(registry, atom);
-      if (options.refresh) {
+      if (options.refresh && cached !== undefined && cached._tag !== "Initial" && !cached.waiting) {
         yield* Effect.sync(() => {
           const current = registry.get(atom);
           if (current._tag !== "Initial" && !current.waiting) {

@@ -82,3 +82,52 @@ describe("Codex device context", () => {
 function runtimeInstructions(runtime: Parameters<typeof buildCodexAdditionalContext>[0]) {
   return buildCodexAdditionalContext(runtime).t3_code_runtime!.value;
 }
+
+describe("SPEC169 application delegation context", () => {
+  it("uses application context for ON, blocks missing mounts and restores the exact OFF text", () => {
+    const runtime = { model: "selected-parent", reasoningEffort: "high" };
+    const off = buildCodexAdditionalContext(runtime, false);
+    const on = buildCodexAdditionalContext(runtime, false, {
+      bridgetDelegationPreference: "prefer",
+      hasBridgetMcp: true,
+    });
+    NodeAssert.equal(on.t3_code_orchestration_01?.kind, "application");
+    NodeAssert.match(orchestrationText(on), /bridget_auto_delegate/);
+    NodeAssert.doesNotMatch(orchestrationText(on), /Prefer native subagent tools/);
+    const blocked = buildCodexAdditionalContext(runtime, false, {
+      bridgetDelegationPreference: "prefer",
+      hasBridgetMcp: false,
+    });
+    NodeAssert.match(orchestrationText(blocked), /preference: blocked/);
+    NodeAssert.deepEqual(
+      buildCodexAdditionalContext(runtime, false, { bridgetDelegationPreference: "off" }),
+      off,
+    );
+  });
+});
+
+function orchestrationText(
+  context: Record<string, { readonly value: string }> | undefined,
+): string {
+  return Object.entries(context ?? {})
+    .filter(([key]) => key.startsWith("t3_code_orchestration"))
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([, entry]) => entry.value)
+    .join("\n\n");
+}
+
+it("keeps every Bridget policy entry inside the Codex transport cap", () => {
+  for (const bridgetDelegationPreference of ["off", "prefer", "blocked"] as const) {
+    for (const hasT3Mcp of [false, true]) {
+      const context = buildCodexAdditionalContext({ model: "test" }, true, {
+        bridgetDelegationPreference,
+        hasT3Mcp,
+        hasBridgetMcp: true,
+      });
+      for (const value of Object.values(context))
+        NodeAssert.ok(
+          Buffer.byteLength(value.value, "utf8") <= CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
+        );
+    }
+  }
+});

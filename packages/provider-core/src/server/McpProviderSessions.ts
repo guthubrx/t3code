@@ -7,7 +7,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 
-import type { McpProviderSessionConfig } from "./mcpSession.ts";
+import {
+  activateMcpProviderSession,
+  deactivateMcpProviderSession,
+  type McpProviderSessionConfig,
+} from "./mcpSession.ts";
 
 // Other providers may never consume these references.
 const MAX_KEPT_HTML_RENDERS = 64;
@@ -109,6 +113,9 @@ const make = Effect.gen(function* () {
   return McpProviderSessions.of({
     set: Effect.fn("McpProviderSessions.set")(function* (config) {
       const current = yield* Ref.get(sessions);
+      const previous = current.get(config.threadId);
+      if (previous !== undefined && previous !== config) deactivateMcpProviderSession(previous);
+      activateMcpProviderSession(config);
       if (current.get(config.threadId)?.providerSessionId !== config.providerSessionId) {
         yield* Ref.update(htmlRenders, (kept) => {
           const next = new Map(kept);
@@ -123,6 +130,8 @@ const make = Effect.gen(function* () {
     }),
     clear: Effect.fn("McpProviderSessions.clear")(function (threadId) {
       return Ref.update(sessions, (current) => {
+        const previous = current.get(threadId);
+        if (previous !== undefined) deactivateMcpProviderSession(previous);
         const next = new Map(current);
         next.delete(threadId);
         return next;

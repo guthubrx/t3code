@@ -771,10 +771,18 @@ export interface AcpAdapterV2SubagentUpdate {
   readonly suppressNormalTool?: boolean;
 }
 
+export interface AcpExtraMcpServers {
+  readonly servers: ReadonlyArray<EffectAcpSchema.McpServer>;
+  readonly hasBridgetMcp: boolean;
+}
+
 export interface AcpAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly flavor: AcpAdapterV2Flavor;
   readonly selfInvocation: SelfInvocation;
+  readonly resolveExtraMcpServers?: (
+    session: McpProviderSession.McpProviderSessionConfig | undefined,
+  ) => Effect.Effect<AcpExtraMcpServers>;
   readonly clientTerminals?: {
     readonly environment?: NodeJS.ProcessEnv;
     readonly shellCommands?: boolean;
@@ -1000,6 +1008,7 @@ interface AcpMcpContext {
   readonly servers: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly acpServers: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly httpServers: ReadonlyArray<EffectAcpSchema.McpServer>;
+  readonly hasBridgetMcp: boolean;
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly endpoint?: string;
   readonly authorization?: string;
@@ -1044,9 +1053,12 @@ function acpMcpContext(
   mcpOverHttp: boolean | undefined,
   deferMcpTools: boolean | undefined,
   callLauncher: string | undefined,
+  extra?: AcpExtraMcpServers,
 ): AcpMcpContext {
+  const extraServers = extra?.servers ?? [];
+  const hasBridgetMcp = extra?.hasBridgetMcp === true;
   if (session === undefined) {
-    return { servers: [], acpServers: [], httpServers: [] };
+    return { servers: [], acpServers: [], httpServers: [], hasBridgetMcp: false };
   }
   // codex-acp 1.2.0 and pi-acp drop injected HTTP servers, so HTTP is opt-in per flavor.
   return {
@@ -1061,8 +1073,9 @@ function acpMcpContext(
           { name: "T3_ACP_MCP_AUTHORIZATION", value: session.authorizationHeader },
         ],
       },
+      ...extraServers,
     ],
-    acpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" }],
+    acpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" }, ...extraServers],
     httpServers:
       mcpOverHttp === true
         ? [
@@ -1077,8 +1090,10 @@ function acpMcpContext(
                   : []),
               ],
             },
+            ...extraServers,
           ]
         : [],
+    hasBridgetMcp,
     endpoint: session.endpoint,
     authorization: session.authorizationHeader,
     processEnvironment: {
@@ -1653,6 +1668,12 @@ interface ActiveAcpTurn {
   readonly startedAt: DateTime.Utc;
   readonly completed: Deferred.Deferred<void, never>;
   readonly itemOrdinals: Map<string, number>;
+  bridgetPermission?:
+    | {
+        readonly session: McpProviderSession.McpProviderSessionConfig;
+        readonly revision: number;
+      }
+    | undefined;
   readonly outgoingPrompt?: ReadonlyArray<EffectAcpSchema.ContentBlock> | undefined;
   consumedPromptMessageId?: string;
   readonly user: ActiveTextStream;
@@ -2034,8 +2055,31 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
       : mcpSessions
           .read(threadId)
           .pipe(
-            Effect.map((session) =>
-              acpMcpContext(session, self, flavor.mcpOverHttp, flavor.deferMcpTools, callLauncher),
+            Effect.flatMap((session) =>
+              options.resolveExtraMcpServers === undefined || session === undefined
+                ? Effect.succeed(
+                    acpMcpContext(
+                      session,
+                      self,
+                      flavor.mcpOverHttp,
+                      flavor.deferMcpTools,
+                      callLauncher,
+                    ),
+                  )
+                : options
+                    .resolveExtraMcpServers(session)
+                    .pipe(
+                      Effect.map((extra) =>
+                        acpMcpContext(
+                          session,
+                          self,
+                          flavor.mcpOverHttp,
+                          flavor.deferMcpTools,
+                          callLauncher,
+                          extra,
+                        ),
+                      ),
+                    ),
             ),
           );
   const driver = flavor.driver;
@@ -8536,6 +8580,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const threadDisposition = options?.threadDisposition ?? "reusable";
           context.finalizedStatus = settledStatus;
           context.finalized = true;
+          const bridgetPermission = context.bridgetPermission;
+          context.bridgetPermission = undefined;
+          if (bridgetPermission !== undefined) {
+            McpProviderSession.invalidateMcpProviderPermissions(
+              bridgetPermission.session,
+              context.input.runId,
+              bridgetPermission.revision,
+            );
+          }
           const watchdog = context.inactivityWatchdog;
           context.inactivityWatchdog = undefined;
           if (watchdog !== undefined) {
@@ -8925,10 +8978,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           sessionId: string,
         ) {
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+          const extraMcp =
+            options.resolveExtraMcpServers === undefined || mcpSession === undefined
+              ? undefined
+              : yield* options.resolveExtraMcpServers(mcpSession);
           const instructionState = {
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
+            hasBridgetMcp: extraMcp?.hasBridgetMcp === true,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
+            bridgetDelegationPreference: turnInput.bridgetDelegationPreference,
           } satisfies T3AcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined
@@ -8992,6 +9051,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           return {
             prompt,
+            hasBridgetMcp: instructionState.hasBridgetMcp,
             instructionState: text === messageText ? undefined : instructionState,
             runtimeInstructions: sendRuntimeInstructions ? runtimeInstructions : undefined,
             compactionMarker,
@@ -9464,6 +9524,61 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   context.subagentsBySessionId.set(subagent.childSessionId, subagent);
                 }
               }
+            }
+            const bridgetPermissionCwd = turnInput.runtimePolicy.cwd;
+            const bridgetPermissionSession =
+              bridgetPermissionCwd === null
+                ? undefined
+                : promptParts !== null
+                  ? promptParts.hasBridgetMcp
+                    ? yield* mcpSessions.read(turnInput.threadId)
+                    : undefined
+                  : yield* Effect.gen(function* () {
+                      const session = yield* mcpSessions.read(turnInput.threadId);
+                      if (session === undefined || options.resolveExtraMcpServers === undefined) {
+                        return undefined;
+                      }
+                      const extraMcp = yield* options.resolveExtraMcpServers(session);
+                      return extraMcp.hasBridgetMcp ? session : undefined;
+                    });
+            const bridgetPermissionRevision =
+              bridgetPermissionSession !== undefined && bridgetPermissionCwd !== null
+                ? McpProviderSession.publishMcpProviderPermissions(
+                    bridgetPermissionSession,
+                    {
+                      version: 1,
+                      source: "provider_turn",
+                      run_id: turnInput.runId,
+                      provider_session_id: bridgetPermissionSession.providerSessionId,
+                      provider_instance_id: bridgetPermissionSession.providerInstanceId,
+                      driver: "acp",
+                      cwd: bridgetPermissionCwd,
+                      runtime_mode: turnInput.runtimePolicy.runtimeMode,
+                      interaction_mode: turnInput.runtimePolicy.interactionMode,
+                      provider_policy: {
+                        kind: "acp",
+                        permission_mode:
+                          turnInput.runtimePolicy.interactionMode === "plan"
+                            ? "plan"
+                            : turnInput.runtimePolicy.runtimeMode === "full-access" ||
+                                turnInput.runtimePolicy.runtimeMode === "auto"
+                              ? "full-access"
+                              : turnInput.runtimePolicy.runtimeMode === "auto-accept-edits"
+                                ? "auto-accept-edits"
+                                : "default",
+                      },
+                    },
+                    {
+                      attemptId: turnInput.attemptId,
+                      providerThreadId: turnInput.providerThread.id,
+                    },
+                  )
+                : undefined;
+            if (bridgetPermissionSession !== undefined && bridgetPermissionRevision !== undefined) {
+              context.bridgetPermission = {
+                session: bridgetPermissionSession,
+                revision: bridgetPermissionRevision,
+              };
             }
             yield* Ref.set(activeTurn, context);
             yield* Ref.set(stoppedRunQuarantine, false);

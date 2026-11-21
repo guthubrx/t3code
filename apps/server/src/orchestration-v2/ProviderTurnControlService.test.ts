@@ -197,6 +197,7 @@ function layerProjectionStore(
       getThreadSnapshot: () => Effect.die("unused getThreadSnapshot"),
       getThreadSnapshotWindow: () => Effect.die("unused getThreadSnapshotWindow"),
       getPullRequestSnapshot: () => Effect.die("unused getPullRequestSnapshot"),
+      getBridgetTaskThreads: () => Effect.die("unused getBridgetTaskThreads"),
     }),
   );
 }

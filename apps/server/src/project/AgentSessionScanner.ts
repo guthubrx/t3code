@@ -83,10 +83,19 @@ const MAX_METADATA_OPERATIONS_PER_SOURCE = MAX_TRANSCRIPTS_PER_SOURCE * 4;
 const MAX_METADATA_RECORDS_PER_SOURCE = 100_000;
 const MAX_METADATA_RECORDS_PER_TRANSCRIPT = 1_000;
 const RECENT_THREAD_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
-// Screenshot-heavy transcripts can reach GiB; select fields while streaming to avoid allocating payloads.
+// Present SQLite threads as `<home>/thread_history_1.sqlite#<threadId>` so discovery,
+// identity checks and import budgets use the same path as legacy rollout records.
+const CODEX_HISTORY_DB = "thread_history_1.sqlite";
+const CODEX_STATE_DB = "state_5.sqlite";
+const CODEX_SQLITE_MESSAGE_TYPES = "'userMessage','agentMessage'";
+/**
+ * Large tool results (especially screenshots) can make an otherwise ordinary
+ * Codex transcript several GiB. Streaming field selection avoids allocating
+ * those payloads.
+ */
 const MAX_IMPORTED_TRANSCRIPT_BYTES = 4 * 1024 * 1024 * 1024;
-const MAX_IMPORTED_MESSAGES = 200;
-const MAX_IMPORT_HISTORY_BYTES = 32 * 1024 * 1024;
+const MAX_IMPORTED_MESSAGES = 400;
+const MAX_IMPORT_HISTORY_BYTES = 64 * 1024 * 1024;
 const MAX_IMPORT_BYTES = 4 * 1024 * 1024 * 1024;
 const MAX_IMPORT_TRANSCRIPTS = 100;
 const MAX_IMPORT_RECORDS = 100_000;
@@ -814,6 +823,226 @@ function createClaudeHistoryWindow() {
   };
 }
 
+interface CodexSqliteTarget {
+  readonly historyDbPath: string;
+  readonly stateDbPath: string;
+  readonly threadId: string;
+}
+
+interface CodexSqliteThreadSummary {
+  readonly threadId: string;
+  readonly cwd: string;
+  readonly messageCount: number;
+  readonly firstMs: number;
+  readonly lastMs: number;
+}
+
+function codexSqliteFilePath(historyDbPath: string, threadId: string): string {
+  return `${historyDbPath}#${threadId}`;
+}
+
+/** Parse a virtual SQLite transcript path; `null` for ordinary files. */
+function codexSqliteTarget(filePath: string): CodexSqliteTarget | null {
+  const marker = `${CODEX_HISTORY_DB}#`;
+  const index = filePath.lastIndexOf(marker);
+  if (index <= 0) return null;
+  const separator = filePath[index - 1];
+  if (separator !== "/" && separator !== "\\") return null;
+  const threadId = filePath.slice(index + marker.length);
+  if (threadId.length === 0) return null;
+  const homePath = filePath.slice(0, index - 1);
+  return {
+    historyDbPath: filePath.slice(0, index + CODEX_HISTORY_DB.length),
+    stateDbPath: `${homePath}${separator}${CODEX_STATE_DB}`,
+    threadId,
+  };
+}
+
+function openCodexSqlite(dbPath: string): NodeSqlite.DatabaseSync {
+  return new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+}
+
+function codexSqliteIdentity(
+  filePath: string,
+  summary: CodexSqliteThreadSummary,
+): ReturnType<typeof transcriptIdentity> {
+  // Message count and message timestamps stand in for size and mtimes: they
+  // change exactly when the importable content changes.
+  return {
+    filePath,
+    size: summary.messageCount,
+    mtimeMs: summary.lastMs,
+    device: 0,
+    inode: null,
+    birthtimeMs: summary.firstMs,
+  };
+}
+
+/**
+ * Threads with at least one message, excluding archived ones. Throws when a
+ * database is missing or unreadable; callers treat that as "no SQLite home".
+ */
+function listCodexSqliteThreads(dbs: {
+  readonly historyDbPath: string;
+  readonly stateDbPath: string;
+}): ReadonlyArray<CodexSqliteThreadSummary> {
+  const history = openCodexSqlite(dbs.historyDbPath);
+  try {
+    const state = openCodexSqlite(dbs.stateDbPath);
+    try {
+      const counts = history
+        .prepare(
+          `select thread_id, count(*) as n, min(created_at_ms) as first_ms, max(created_at_ms) as last_ms
+           from thread_items where item_type in (${CODEX_SQLITE_MESSAGE_TYPES}) group by thread_id`,
+        )
+        .all() as unknown as ReadonlyArray<{
+        readonly thread_id: string;
+        readonly n: number;
+        readonly first_ms: number | null;
+        readonly last_ms: number | null;
+      }>;
+      const meta = state.prepare("select cwd, archived from threads where id = ?");
+      const summaries: Array<CodexSqliteThreadSummary> = [];
+      for (const row of counts) {
+        const thread = meta.get(row.thread_id) as
+          | { readonly cwd: string; readonly archived: number }
+          | undefined;
+        if (thread === undefined || thread.archived !== 0) continue;
+        if (typeof thread.cwd !== "string" || thread.cwd.trim().length === 0) continue;
+        if (row.last_ms === null || row.first_ms === null) continue;
+        summaries.push({
+          threadId: row.thread_id,
+          cwd: thread.cwd,
+          messageCount: Number(row.n),
+          firstMs: Number(row.first_ms),
+          lastMs: Number(row.last_ms),
+        });
+      }
+      return summaries;
+    } finally {
+      state.close();
+    }
+  } finally {
+    history.close();
+  }
+}
+
+function codexSqliteThreadSummary(target: CodexSqliteTarget): CodexSqliteThreadSummary | null {
+  return (
+    listCodexSqliteThreads(target).find((summary) => summary.threadId === target.threadId) ?? null
+  );
+}
+
+function codexSqliteItemText(itemType: string, itemJson: string): string {
+  let item: unknown;
+  try {
+    item = JSON.parse(itemJson);
+  } catch {
+    return "";
+  }
+  if (typeof item !== "object" || item === null) return "";
+  const record = item as { readonly text?: unknown; readonly content?: unknown };
+  if (itemType === "agentMessage") return typeof record.text === "string" ? record.text : "";
+  if (!Array.isArray(record.content)) return "";
+  return record.content
+    .flatMap((block: unknown) =>
+      typeof block === "object" &&
+      block !== null &&
+      typeof (block as { readonly text?: unknown }).text === "string"
+        ? [(block as { readonly text: string }).text]
+        : [],
+    )
+    .join("\n");
+}
+
+/**
+ * Read one SQLite thread as decoded transcript records in legacy rollout
+ * shapes: a `session_meta` carrying the resumable thread id and cwd, then one
+ * `event_msg`/`response_item` per message. Returns `null` when the record or
+ * history budgets would be exceeded, like the file reader does.
+ */
+function readCodexSqliteRecords(
+  target: CodexSqliteTarget,
+  summary: CodexSqliteThreadSummary,
+  recordLimit: number,
+): {
+  readonly records: Array<DecodedTranscriptRecord>;
+  readonly recordCount: number;
+  readonly historyBytes: number;
+  readonly droppedMessageCount: number;
+  readonly cwd: Option.Option<string>;
+  readonly claudeFields: ClaudeFields;
+} | null {
+  const history = openCodexSqlite(target.historyDbPath);
+  try {
+    const rows = history
+      .prepare(
+        `select item_type, item_json, created_at_ms from thread_items
+         where thread_id = ? and item_type in (${CODEX_SQLITE_MESSAGE_TYPES}) order by rollout_ordinal`,
+      )
+      .all(target.threadId) as unknown as ReadonlyArray<{
+      readonly item_type: string;
+      readonly item_json: string;
+      readonly created_at_ms: number;
+    }>;
+    const records: Array<DecodedTranscriptRecord> = [];
+    let recordCount = 0;
+    let historyBytes = 0;
+    const retain = (value: unknown, bytes: number) => {
+      recordCount += 1;
+      if (recordCount > recordLimit) return false;
+      historyBytes += bytes;
+      if (historyBytes > MAX_IMPORT_HISTORY_BYTES) return false;
+      const decoded = decodeTranscriptValue(value);
+      if (Option.isSome(decoded)) records.push(decoded.value);
+      return true;
+    };
+    const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+    if (
+      !retain(
+        {
+          type: "session_meta",
+          timestamp: iso(summary.firstMs),
+          payload: { id: target.threadId, cwd: summary.cwd },
+        },
+        summary.cwd.length + target.threadId.length,
+      )
+    ) {
+      return null;
+    }
+    for (const row of rows) {
+      const text = codexSqliteItemText(row.item_type, row.item_json);
+      if (text.trim().length === 0) continue;
+      const timestamp = iso(Number(row.created_at_ms));
+      const value =
+        row.item_type === "userMessage"
+          ? { type: "event_msg", timestamp, payload: { type: "user_message", message: text } }
+          : {
+              type: "response_item",
+              timestamp,
+              payload: {
+                type: "message",
+                role: "assistant",
+                content: [{ type: "output_text", text }],
+              },
+            };
+      if (!retain(value, text.length)) return null;
+    }
+    return {
+      records,
+      recordCount,
+      historyBytes,
+      droppedMessageCount: 0,
+      cwd: Option.some(summary.cwd),
+      claudeFields: emptyClaudeFields,
+    };
+  } finally {
+    history.close();
+  }
+}
+
+// Exclude T3's own worktrees, including other homes' `.t3/worktrees` directories.
+// Check the spelling and realpath so directory aliases cannot bypass this filter.
 function normalizeForWorktreeMatch(value: string, caseFold: boolean): string {
   const normalized = `${value.replaceAll("\\", "/")}/`;
   return caseFold ? normalized.toLowerCase() : normalized;
@@ -919,6 +1148,10 @@ export const make = Effect.gen(function* () {
   const baseDir = path.resolve(serverConfig.baseDir);
   const worktreesDir = path.resolve(serverConfig.worktreesDir);
   const platform = yield* HostProcess.Platform;
+  const realBaseDir = yield* fileSystem.realPath(baseDir).pipe(Effect.orElseSucceed(() => baseDir));
+  const realWorktreesDir = yield* fileSystem
+    .realPath(worktreesDir)
+    .pipe(Effect.orElseSucceed(() => worktreesDir));
   const isWindows = platform === "win32";
   const foldWorktreeCase = isWindows;
   const hostEnvironment = yield* HostProcess.Environment;
@@ -934,17 +1167,28 @@ export const make = Effect.gen(function* () {
     path.join(homeDir, "Documents", "Codex"),
   ];
 
-  const isExcludedProjectPath = (candidatePath: string) =>
+  const isNonProjectPath = (candidatePath: string) =>
     excludedProjectRoots.has(normalizeProjectPathForComparison(candidatePath)) ||
     excludedProjectAncestors.some((ancestor) =>
       normalizeForWorktreeMatch(candidatePath, foldWorktreeCase).startsWith(
         normalizeForWorktreeMatch(ancestor, foldWorktreeCase),
       ),
+    );
+  const isT3InternalPath = (candidatePath: string) =>
+    [baseDir, realBaseDir].some((root) =>
+      normalizeForWorktreeMatch(candidatePath, foldWorktreeCase).startsWith(
+        normalizeForWorktreeMatch(root, foldWorktreeCase),
+      ),
     ) ||
-    normalizeForWorktreeMatch(candidatePath, foldWorktreeCase).startsWith(
-      normalizeForWorktreeMatch(baseDir, foldWorktreeCase),
-    ) ||
-    isT3ManagedWorktree(candidatePath, worktreesDir, foldWorktreeCase);
+    [worktreesDir, realWorktreesDir].some((root) =>
+      isT3ManagedWorktree(candidatePath, root, foldWorktreeCase),
+    );
+  // A root the user registered as a project is a project wherever it lives,
+  // home directory included; only T3's own directories stay out.
+  const isExcludedProjectPath = (candidatePath: string, registeredRoots?: ReadonlySet<string>) =>
+    isT3InternalPath(candidatePath) ||
+    (isNonProjectPath(candidatePath) &&
+      !registeredRoots?.has(normalizeProjectPathForComparison(candidatePath)));
 
   const listDirectory = (directory: string) =>
     fileSystem.readDirectory(directory).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
@@ -979,6 +1223,49 @@ export const make = Effect.gen(function* () {
     });
   });
 
+  // cwd of each virtual SQLite transcript seen during discovery: `readCwd` must
+  // not reopen a database per thread.
+  const codexSqliteCwds = new Map<string, string>();
+
+  const codexSqliteThreads = (dbs: {
+    readonly historyDbPath: string;
+    readonly stateDbPath: string;
+  }) =>
+    Effect.try({
+      try: () => listCodexSqliteThreads(dbs),
+      catch: (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
+    }).pipe(
+      // A home without SQLite databases is the normal pre-0.15 case, not a warning.
+      Effect.orElseSucceed((): ReadonlyArray<CodexSqliteThreadSummary> => []),
+    );
+
+  const codexSqliteIdentityOption = (filePath: string, target: CodexSqliteTarget) =>
+    Effect.try({
+      try: () => codexSqliteThreadSummary(target),
+      catch: (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
+    }).pipe(
+      Effect.map((summary) =>
+        summary === null
+          ? Option.none<ReturnType<typeof transcriptIdentity>>()
+          : Option.some(codexSqliteIdentity(filePath, summary)),
+      ),
+      Effect.orElseSucceed(() => Option.none<ReturnType<typeof transcriptIdentity>>()),
+    );
+
+  /** File identity for ordinary transcripts, database identity for SQLite ones. */
+  const transcriptIdentityOption = Effect.fn("AgentSessionScanner.transcriptIdentityOption")(
+    function* (filePath: string) {
+      const target = codexSqliteTarget(filePath);
+      if (target !== null) return yield* codexSqliteIdentityOption(filePath, target);
+      const stats = yield* statOption(filePath);
+      if (Option.isNone(stats) || stats.value.type !== "File") {
+        return Option.none<ReturnType<typeof transcriptIdentity>>();
+      }
+      return Option.some(transcriptIdentity(filePath, stats.value));
+    },
+  );
+
+  /** Match directory aliases without assuming the host volume is case-insensitive. */
   const directoryIdentity = Effect.fn("AgentSessionScanner.directoryIdentity")(function* (
     target: string,
     knownStats?: FileSystem.File.Info,
@@ -997,15 +1284,17 @@ export const make = Effect.gen(function* () {
   /** Stats a directory that may be offered as a project, or none when it is missing or excluded. */
   const projectDirectoryStats = Effect.fn("AgentSessionScanner.projectDirectoryStats")(function* (
     directory: string,
+    registeredRoots?: ReadonlySet<string>,
   ) {
-    if (isExcludedProjectPath(directory)) return Option.none<FileSystem.File.Info>();
+    if (isExcludedProjectPath(directory, registeredRoots))
+      return Option.none<FileSystem.File.Info>();
     const stats = yield* statOption(directory);
     if (Option.isNone(stats) || stats.value.type !== "Directory") return Option.none();
     const realPath = yield* fileSystem
       .realPath(directory)
       .pipe(Effect.orElseSucceed(() => directory));
     // Symlinks can disguise excluded worktree paths; re-check their targets.
-    return isExcludedProjectPath(realPath) ? Option.none() : stats;
+    return isExcludedProjectPath(realPath, registeredRoots) ? Option.none() : stats;
   });
 
   // Paths whose own read outlived the deadline, mapped to when they may be read
@@ -1144,12 +1433,12 @@ export const make = Effect.gen(function* () {
 
   /** Maps each directory to the project it counts toward: a linked worktree counts toward its main checkout. */
   const resolveDirectoryProjects = Effect.fn("AgentSessionScanner.resolveDirectoryProjects")(
-    function* (resolvedDirectories: ReadonlyArray<string>) {
+    function* (resolvedDirectories: ReadonlyArray<string>, registeredRoots?: ReadonlySet<string>) {
       // Stat every directory first so one batch reads all git identities.
       const directories = new Map<string, Option.Option<FileSystem.File.Info>>();
       for (const resolved of resolvedDirectories) {
         if (directories.has(resolved)) continue;
-        directories.set(resolved, yield* projectDirectoryStats(resolved));
+        directories.set(resolved, yield* projectDirectoryStats(resolved, registeredRoots));
       }
       const directoryGitIdentities = yield* readGitIdentities(
         Array.from(directories).flatMap(([directory, stats]) =>
@@ -1172,7 +1461,9 @@ export const make = Effect.gen(function* () {
         } else if (gitIdentity._tag === "Worktree") {
           const { mainCheckout } = gitIdentity;
           const mainStats =
-            mainCheckout === null ? Option.none() : yield* projectDirectoryStats(mainCheckout);
+            mainCheckout === null
+              ? Option.none()
+              : yield* projectDirectoryStats(mainCheckout, registeredRoots);
           projects.set(
             resolved,
             mainCheckout !== null && Option.isSome(mainStats)
@@ -1202,6 +1493,15 @@ export const make = Effect.gen(function* () {
     transcript: TranscriptCandidate,
     budget: MetadataReadBudget,
   ) {
+    const sqliteTarget = codexSqliteTarget(transcript.filePath);
+    if (sqliteTarget !== null) {
+      const cached = codexSqliteCwds.get(transcript.filePath);
+      if (cached !== undefined) return cached;
+      return yield* Effect.try({
+        try: () => codexSqliteThreadSummary(sqliteTarget)?.cwd ?? null,
+        catch: (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
+      }).pipe(Effect.orElseSucceed(() => null));
+    }
     if (transcript.identity.size === 0) return null;
     if (
       budget.bytesRemaining === 0 ||
@@ -1290,6 +1590,36 @@ export const make = Effect.gen(function* () {
     source: AgentSessionSource,
     prefix?: { readonly endByteOffset: number; readonly historyBytes: number },
   ) {
+    const sqliteTarget = codexSqliteTarget(filePath);
+    if (sqliteTarget !== null) {
+      // Identity is checked on both sides of the read, like the file path does.
+      return yield* Effect.try({
+        try: () => {
+          const before = codexSqliteThreadSummary(sqliteTarget);
+          if (
+            before === null ||
+            !sameTranscriptIdentity(expected, codexSqliteIdentity(filePath, before))
+          ) {
+            return null;
+          }
+          const snapshot = readCodexSqliteRecords(sqliteTarget, before, MAX_IMPORT_RECORDS);
+          if (snapshot === null) return null;
+          const after = codexSqliteThreadSummary(sqliteTarget);
+          return after !== null &&
+            sameTranscriptIdentity(expected, codexSqliteIdentity(filePath, after))
+            ? snapshot
+            : null;
+        },
+        catch: (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not read imported Codex SQLite thread", {
+            filePath,
+            cause,
+          }).pipe(Effect.as(null)),
+        ),
+      );
+    }
     const compressed = isCompressedTranscript(filePath);
     const readBytes =
       prefix?.endByteOffset ?? (compressed ? MAX_IMPORTED_TRANSCRIPT_BYTES : expected.size);
@@ -1642,6 +1972,25 @@ export const make = Effect.gen(function* () {
           }
         }
       }
+      // Codex 0.15+ keeps sessions in SQLite next to (or instead of) rollouts.
+      if (operationsRemaining <= 0) {
+        truncated = true;
+      } else {
+        operationsRemaining -= 1;
+        const historyDbPath = path.join(homePath, CODEX_HISTORY_DB);
+        const stateDbPath = path.join(homePath, CODEX_STATE_DB);
+        for (const thread of yield* codexSqliteThreads({ historyDbPath, stateDbPath })) {
+          const filePath = codexSqliteFilePath(historyDbPath, thread.threadId);
+          codexSqliteCwds.set(filePath, thread.cwd);
+          transcripts.push({
+            filePath,
+            mtimeMs: thread.lastMs,
+            providerInstanceId,
+            homePath,
+            identity: codexSqliteIdentity(filePath, thread),
+          });
+        }
+      }
       const projectRoots = yield* readCodexProjectRoots(homePath);
       return {
         transcripts: transcripts.map((transcript) => {
@@ -1962,11 +2311,22 @@ export const make = Effect.gen(function* () {
         git: AgentSessionProjectGit | null;
       }
     >();
+    const importedProjects = yield* projectStore
+      .listShells()
+      .pipe(
+        Effect.mapError(
+          (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
+        ),
+      );
+    const registeredRoots = new Set(
+      importedProjects.map((project) => normalizeProjectPathForComparison(project.workspaceRoot)),
+    );
     const directoryProjects = yield* resolveDirectoryProjects(
       raw.flatMap((candidate) => {
         const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
         return path.isAbsolute(expanded) ? [path.resolve(expanded)] : [];
       }),
+      registeredRoots,
     );
 
     for (const candidate of raw) {
@@ -1996,14 +2356,8 @@ export const make = Effect.gen(function* () {
           : Math.max(existing.lastActiveAtMs, candidate.lastActiveAtMs);
     }
 
-    // Resolve persisted roots too; transcripts may use different symlinks to the same directory.
-    const importedProjects = yield* projectStore
-      .listShells()
-      .pipe(
-        Effect.mapError(
-          (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
-        ),
-      );
+    // Resolve persisted roots too. A project and a transcript can name
+    // different symlinks to the same directory.
     const importedProjectsByRoot = new Map<string, (typeof importedProjects)[number]>();
     for (const project of importedProjects) {
       const projectRoot = path.resolve(expandHomePath(project.workspaceRoot, homeDir));
@@ -2052,7 +2406,9 @@ export const make = Effect.gen(function* () {
   ) {
     const root = path.resolve(expandHomePath(workspaceRoot, homeDir));
     const realRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
-    if (isExcludedProjectPath(root) || isExcludedProjectPath(realRoot)) return Stream.empty;
+    // Imports always target a registered project: only T3's own directories
+    // are refused here.
+    if (isT3InternalPath(root) || isT3InternalPath(realRoot)) return Stream.empty;
     const rootIdentity = yield* directoryIdentity(root);
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const cutoffMs = nowMs - RECENT_THREAD_WINDOW_MS;
@@ -2202,11 +2558,11 @@ export const make = Effect.gen(function* () {
           if (completed === undefined && (transcriptsRemaining === 0 || bytesRemaining === 0)) {
             return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
           }
-          const stats = yield* statOption(transcript.filePath);
-          if (Option.isNone(stats) || stats.value.type !== "File") {
+          const identityOption = yield* transcriptIdentityOption(transcript.filePath);
+          if (Option.isNone(identityOption)) {
             return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
           }
-          const identity = transcriptIdentity(transcript.filePath, stats.value);
+          const identity = identityOption.value;
           const completedSource = completed?.find(
             (source) =>
               source.provider === candidate.source && sameTranscriptIdentity(source, identity),

@@ -529,6 +529,15 @@ export const layerWithOptions = (
           Effect.orElseSucceed(() => null),
         );
       });
+      const delegationPreference = Option.isNone(serverSettings)
+        ? Effect.succeed("off" as const)
+        : serverSettings.value.getBridgetDelegationPreference.pipe(
+            Effect.catch(() =>
+              Effect.logWarning("Could not read Bridget delegation preference.").pipe(
+                Effect.as("blocked" as const),
+              ),
+            ),
+          );
       const layerScope = yield* Effect.scope;
       // Group signals stop providers before restart capture; drop post-signal events so recovery owns that state.
       const shutdownSignal = { received: false };
@@ -2653,7 +2662,10 @@ export const layerWithOptions = (
                     ),
                   ),
                   () =>
-                    runtime.startTurn(input).pipe(turnMetrics("send", input.modelSelection.model)),
+                    Effect.gen(function* () {
+                      const bridgetDelegationPreference = yield* delegationPreference;
+                      return yield* runtime.startTurn({ ...input, bridgetDelegationPreference });
+                    }).pipe(turnMetrics("send", input.modelSelection.model)),
                   (_, exit) =>
                     Exit.isFailure(exit)
                       ? observeActivity(

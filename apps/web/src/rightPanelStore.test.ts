@@ -27,6 +27,7 @@ beforeEach(() => {
     threadPanelVisibilityByThreadKey: {},
     userActionRevisionByThreadKey: {},
     closeRevisionByThreadKey: {},
+    bridgetSelectionByContextKey: {},
   });
 });
 
@@ -41,6 +42,104 @@ async function reloadRightPanelStore() {
 }
 
 describe("rightPanelStore", () => {
+  const selected = "10000000-0000-4000-8000-000000000001";
+  const selectionKey = JSON.stringify(["env-1", "project-A", "thread-A"]);
+  it("memorizes only a Bridget UUID independently of the panel surfaces", () => {
+    const store = useRightPanelStore.getState();
+    store.setBridgetSelection(selectionKey, selected);
+    store.open(refA, "bridget");
+    store.open(refA, "files");
+    store.closeAllSurfaces(refA);
+    expect(useRightPanelStore.getState().bridgetSelectionByContextKey).toEqual({
+      [selectionKey]: selected,
+    });
+    const persisted = useRightPanelStore.persist.getOptions().partialize!(
+      useRightPanelStore.getState(),
+    );
+    expect(persisted).toMatchObject({ bridgetSelectionByContextKey: { [selectionKey]: selected } });
+    expect(JSON.stringify(persisted)).not.toContain("body");
+    store.removeThread(refA);
+    expect(useRightPanelStore.getState().bridgetSelectionByContextKey).toEqual({});
+  });
+  it("isolates Bridget choices by environment, project and conversation", () => {
+    const keys = [
+      selectionKey,
+      JSON.stringify(["env-2", "project-A", "thread-A"]),
+      JSON.stringify(["env-1", "project-B", "thread-A"]),
+      JSON.stringify(["env-1", "project-A", "thread-B"]),
+    ];
+    keys.forEach((key, index) =>
+      useRightPanelStore
+        .getState()
+        .setBridgetSelection(key, selected.replace(/1$/, String(index + 1))),
+    );
+    expect(Object.keys(useRightPanelStore.getState().bridgetSelectionByContextKey)).toEqual(keys);
+    useRightPanelStore.getState().removeThread(refA);
+    expect(Object.keys(useRightPanelStore.getState().bridgetSelectionByContextKey)).toEqual([
+      keys[1],
+      keys[3],
+    ]);
+  });
+  it("migrates old snapshots to an empty selection table and rejects bodies or malformed keys", () => {
+    expect(migratePersistedRightPanelState({ byThreadKey: {} })).toMatchObject({
+      bridgetSelectionByContextKey: {},
+    });
+    expect(
+      migratePersistedRightPanelState({
+        byThreadKey: {},
+        bridgetSelectionByContextKey: {
+          [selectionKey]: selected,
+          bad: selected,
+          '["env","thread"]': selected,
+          '["env","project","thread"]': { body: "secret" },
+        },
+      }),
+    ).toMatchObject({ bridgetSelectionByContextKey: { [selectionKey]: selected } });
+    useRightPanelStore.getState().setBridgetSelection(selectionKey, "message body");
+    expect(useRightPanelStore.getState().bridgetSelectionByContextKey).toEqual({});
+  });
+  it("validates selection references when rehydrating the current storage version", () => {
+    const merge = useRightPanelStore.persist.getOptions().merge!;
+    const restored = merge(
+      {
+        bridgetSelectionByContextKey: {
+          [selectionKey]: { body: "secret" },
+          [JSON.stringify(["env", "project", "thread"])]: selected,
+        },
+      },
+      useRightPanelStore.getState(),
+    );
+    expect(restored.bridgetSelectionByContextKey).toEqual({
+      [JSON.stringify(["env", "project", "thread"])]: selected,
+    });
+    expect(typeof restored.setBridgetSelection).toBe("function");
+  });
+  it("keeps Bridget singleton scoped by environment and conversation through migration", () => {
+    const store = useRightPanelStore.getState();
+    store.open(refA, "bridget");
+    store.open(refA, "bridget");
+    const remote = scopeThreadRef("env-2" as EnvironmentId, refA.threadId);
+    store.open(remote, "bridget");
+    expect(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).surfaces,
+    ).toEqual([{ id: "bridget", kind: "bridget" }]);
+    const migrated = migratePersistedRightPanelState({
+      byThreadKey: useRightPanelStore.getState().byThreadKey,
+    });
+    useRightPanelStore.setState(migrated);
+    store.closeSurface(refA, "bridget");
+    expect(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).surfaces,
+    ).toEqual([]);
+    expect(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, remote)
+        .activeSurfaceId,
+    ).toBe("bridget");
+    expect(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refB).surfaces,
+    ).toEqual([]);
+  });
+
   it("opens a hosted side chat's panel actions in its parent's panel until unhosted", () => {
     const store = useRightPanelStore.getState();
     const unhost = hostRightPanel(refB, refA);
@@ -647,6 +746,7 @@ describe("rightPanelStore", () => {
         },
       }),
     ).toEqual({
+      bridgetSelectionByContextKey: {},
       byThreadKey: {
         "env-1:thread-A": {
           isOpen: false,
@@ -670,6 +770,7 @@ describe("rightPanelStore", () => {
         },
       }),
     ).toEqual({
+      bridgetSelectionByContextKey: {},
       byThreadKey: {
         "env-1:thread-A": {
           isOpen: true,
@@ -714,6 +815,7 @@ describe("rightPanelStore", () => {
         },
       }),
     ).toEqual({
+      bridgetSelectionByContextKey: {},
       byThreadKey: {
         "env-1:thread-A": {
           isOpen: true,
@@ -760,6 +862,7 @@ describe("rightPanelStore", () => {
         },
       }),
     ).toEqual({
+      bridgetSelectionByContextKey: {},
       byThreadKey: { "env-1:thread-A": panelState },
       threadPanelVisibilityByThreadKey: {},
     });
@@ -789,6 +892,7 @@ describe("rightPanelStore", () => {
         },
       }),
     ).toEqual({
+      bridgetSelectionByContextKey: {},
       byThreadKey: {
         "env-1:thread-A": {
           isOpen: false,
@@ -815,6 +919,7 @@ describe("rightPanelStore", () => {
       }),
     ).toEqual({
       byThreadKey: {},
+      bridgetSelectionByContextKey: {},
       threadPanelVisibilityByThreadKey: {
         "env-1:thread-A": { inlineOpen: false, popoverOpen: false },
       },

@@ -93,7 +93,6 @@ import {
   isAtomCommandInterrupted,
   settlePromise,
   squashAtomCommandFailure,
-  type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import { isElectron } from "../env";
 import {
@@ -194,6 +193,10 @@ import {
   isTrailingDoubleClick,
   orderItemsByPreferredIds,
   planSidebarThreadDrop,
+  executeSidebarThreadDrop,
+  shouldReleaseSidebarThreadDrop,
+  type SidebarThreadDrop,
+  resolveSidebarDragKeys,
   reduceSidebarProjectScopeMenuState,
   resolveAdjacentThreadId,
   resolveSidebarSweepKeys,
@@ -344,16 +347,7 @@ const WORKING_SHELF_EXPANDED_KEY = "t3code:sidebar:working-expanded";
 
 const inboxReturns = createInboxReturnTracker();
 
-type SidebarOptimisticDrop = {
-  readonly key: string;
-  readonly sourceSection: SidebarSection;
-  readonly section: "pinned" | "active" | "settled";
-  readonly occurredAt: string;
-  readonly clearsSnooze: boolean;
-  readonly order: readonly string[] | null;
-  readonly keysAtDrop: ReadonlyMap<string, string | null>;
-  readonly assignedKeys: ReadonlyMap<string, string>;
-};
+type SidebarOptimisticDrop = SidebarThreadDrop;
 
 interface SidebarThreadPartitionInput {
   readonly threads: readonly EnvironmentThreadShell[];
@@ -387,25 +381,38 @@ const NO_DRAGGED_ORDERS: {
 } = { settledOrder: NO_DRAGGED_ORDER, activeOrder: undefined };
 
 function resolveDraggedOrders(input: {
-  readonly drag: { readonly activeKey: string; readonly occurredAt: string };
+  readonly drag: {
+    readonly activeKey: string;
+    readonly keys: readonly string[];
+    readonly occurredAt: string;
+  };
   readonly threadByKey: ReadonlyMap<string, EnvironmentThreadShell>;
   readonly settledThreads: readonly EnvironmentThreadShell[];
   readonly activeThreads: readonly EnvironmentThreadShell[];
   readonly workingShelfEnabled: boolean;
 }): typeof NO_DRAGGED_ORDERS {
   const { drag, threadByKey, settledThreads, activeThreads, workingShelfEnabled } = input;
-  const thread = threadByKey.get(drag.activeKey);
-  if (thread === undefined) return NO_DRAGGED_ORDERS;
+  const movingKeys = new Set(drag.keys);
+  const movingThreads = drag.keys.flatMap((key) => {
+    const thread = threadByKey.get(key);
+    return thread === undefined ? [] : [thread];
+  });
+  if (movingThreads.length === 0) return NO_DRAGGED_ORDERS;
   const others = (list: readonly EnvironmentThreadShell[]) =>
-    list.filter((candidate) => threadShellKey(candidate) !== drag.activeKey);
+    list.filter((candidate) => !movingKeys.has(threadShellKey(candidate)));
   return {
     settledOrder: sortSettledThreads([
       ...others(settledThreads),
-      applySidebarThreadDrop(thread, "settled", drag.occurredAt),
+      ...movingThreads.map((thread) => applySidebarThreadDrop(thread, "settled", drag.occurredAt)),
     ]).map(threadShellKey),
     activeOrder: workingShelfEnabled
       ? sortInboxThreadsByReturn(
-          [...others(activeThreads), applySidebarThreadDrop(thread, "active", drag.occurredAt)],
+          [
+            ...others(activeThreads),
+            ...movingThreads.map((thread) =>
+              applySidebarThreadDrop(thread, "active", drag.occurredAt),
+            ),
+          ],
           inboxReturns.returnedAt,
         ).map(threadShellKey)
       : undefined,
@@ -652,7 +659,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
   for (const thread of visible) {
     const configLoaded = serverConfigs.has(thread.environmentId);
     const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-    if (optimisticDrop?.key === threadKey) {
+    if (optimisticDrop?.sourceSections.has(threadKey)) {
       const projected = applySidebarThreadDrop(
         thread,
         optimisticDrop.section,
@@ -741,74 +748,24 @@ function olderSettledScopes(
 }
 
 function isOptimisticDropReleased(input: {
-  readonly optimisticDrop: SidebarOptimisticDrop;
-  readonly threads: readonly EnvironmentThreadShell[];
+  readonly optimisticDrop: SidebarThreadDrop;
+  readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly pinnedKeys: readonly string[];
   readonly activeKeys: readonly string[];
   readonly now: string;
 }): boolean {
-  const { optimisticDrop, threads, pinnedKeys, activeKeys, now } = input;
-  const canonicalByKey = new Map(
-    threads.map((thread) => [
-      scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-      thread,
-    ]),
-  );
-  const thread = canonicalByKey.get(optimisticDrop.key);
-  if (thread === undefined || thread.archivedAt !== null) {
-    return true;
-  }
-  const canonicalSection = effectiveSnoozed(thread, { now })
-    ? "snoozed"
-    : thread.settledOverride === "settled"
-      ? "settled"
-      : thread.pinnedAt != null
-        ? "pinned"
-        : "active";
-  if (
-    canonicalSection !== optimisticDrop.sourceSection &&
-    canonicalSection !== optimisticDrop.section
-  ) {
-    return true;
-  }
-  if (optimisticDrop.order === null) {
-    // Settle emits unpin/unsnooze too; hold projected fields and sort times until the whole move completes.
-    if (
-      canonicalSection === optimisticDrop.section &&
-      thread.pinnedAt == null &&
-      (!optimisticDrop.clearsSnooze || thread.snoozedUntil == null)
-    ) {
-      return true;
-    }
-    return false;
-  }
-  if (canonicalSection !== optimisticDrop.section) return false;
-  if (optimisticDrop.clearsSnooze && thread.snoozedUntil != null) return false;
-  const destinationKeys = optimisticDrop.section === "pinned" ? pinnedKeys : activeKeys;
-  const canonicalDestination = destinationKeys.flatMap((key) => {
-    const canonical = canonicalByKey.get(key);
-    return canonical === undefined ? [] : [canonical];
+  return shouldReleaseSidebarThreadDrop({
+    drop: input.optimisticDrop,
+    threadByKey: new Map(
+      input.threads.map((thread) => [
+        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+        thread,
+      ]),
+    ),
+    pinnedKeys: input.pinnedKeys,
+    activeKeys: input.activeKeys,
+    now: input.now,
   });
-  const keyByThread = new Map(
-    canonicalDestination.map((thread) => [
-      scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-      (optimisticDrop.section === "pinned" ? thread.pinOrderKey : thread.activeOrderKey) ?? null,
-    ]),
-  );
-  const heldOrder = optimisticDrop.order;
-  const heldKeys = new Set(heldOrder);
-  const membershipChanged =
-    destinationKeys.length !== heldOrder.length ||
-    destinationKeys.some((key) => !heldKeys.has(key));
-  const foreignKeyLanded = destinationKeys.some((threadKey) => {
-    const currentKey = keyByThread.get(threadKey) ?? null;
-    if (currentKey === (optimisticDrop.keysAtDrop.get(threadKey) ?? null)) return false;
-    return currentKey !== optimisticDrop.assignedKeys.get(threadKey);
-  });
-  const allAssignmentsLanded = [...optimisticDrop.assignedKeys].every(
-    ([threadKey, orderKey]) => keyByThread.get(threadKey) === orderKey,
-  );
-  return membershipChanged || foreignKeyLanded || allAssignmentsLanded;
 }
 
 // Build maps in a hook so the compiler can prove they are frozen and cache them.
@@ -1054,6 +1011,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const shiftGuardRef = useRef<ReturnType<typeof createSidebarShiftGuard> | null>(null);
   const [dragState, setDragState] = useState<{
     readonly activeKey: string;
+    readonly keys: readonly string[];
     readonly activeSection: SidebarSection;
     readonly occurredAt: string;
     readonly activationY: number | null;
@@ -1947,9 +1905,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     }
     setDragState({
       activeKey,
+      keys: resolveSidebarDragKeys(
+        sidebarListItems,
+        activeKey,
+        useThreadSelectionStore.getState().selectedThreadKeys,
+      ),
       activeSection,
       targetSection: activeSection,
       contextDrag: false,
+      // oxlint-disable-next-line react/purity -- captures the drag event timestamp, outside render
       occurredAt: new Date().toISOString(),
       activationY:
         event.activatorEvent instanceof PointerEvent ? event.activatorEvent.clientY : null,
@@ -2013,10 +1977,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   }
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels the dnd-kit drag sensor when the dragged row leaves the list
   useEffect(() => {
-    if (
-      dragState !== null &&
-      !sidebarListItems.some((item) => item.kind === "thread" && item.key === dragState.activeKey)
-    ) {
+    const visibleKeys = new Set(
+      sidebarListItems.flatMap((item) => (item.kind === "thread" ? [item.key] : [])),
+    );
+    if (dragState !== null && dragState.keys.some((key) => !visibleKeys.has(key))) {
       cancelThreadDrag();
     }
   }, [cancelThreadDrag, dragState, sidebarListItems]);
@@ -2047,7 +2011,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   }, [listMotionPass, shelfExpansionKey]);
   const handleThreadDragOver = (event: DragOverEvent) => {
     const target = event.over
-      ? resolveSidebarDropTarget(sidebarListItems, String(event.active.id), String(event.over.id))
+      ? resolveSidebarDropTarget(
+          sidebarListItems,
+          String(event.active.id),
+          String(event.over.id),
+          dragState?.keys,
+        )
       : null;
     setDragState((current) =>
       current === null || current.activeKey !== String(event.active.id)
@@ -2069,6 +2038,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         });
   const sidebarSortingStrategy = createSidebarSortingStrategy({
     items: sidebarListItems,
+    movingKeys: dragState?.keys,
     enabled: !isContextDrag,
     boundaryLabelHeight: SIDEBAR_DRAG_LABEL_HEIGHT,
     settledOrder: draggedSettledOrder,
@@ -2081,6 +2051,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const draggedThreadKey = dragState?.activeKey;
   const draggedFromSection = dragState?.activeSection;
   const dragActivationY = dragState?.activationY;
+  const movingThreads = (() =>
+    (dragState?.keys ?? []).flatMap((key) => {
+      const thread = threadByKey.get(key);
+      const section = sectionByThreadKey.get(key);
+      return thread === undefined || section === undefined
+        ? []
+        : [
+            {
+              key,
+              section,
+              pinned: thread.pinnedAt != null,
+              settled: thread.settledOverride === "settled",
+              supportsSettlement: serverConfigs.has(thread.environmentId),
+            },
+          ];
+    }))();
   const dndCollisionDetection = (() => {
     if (draggedThreadKey === undefined || draggedFromSection === undefined)
       return createSidebarCollisionDetection(() => true);
@@ -2088,12 +2074,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (source === undefined) return createSidebarCollisionDetection(() => false);
     return createSidebarCollisionDetection(
       (id) => {
-        const target = resolveSidebarDropTarget(sidebarListItems, draggedThreadKey, id);
+        const target = resolveSidebarDropTarget(
+          sidebarListItems,
+          draggedThreadKey,
+          id,
+          dragState?.keys,
+        );
         if (target === null) return false;
         return (
           planSidebarThreadDrop({
             activeKey: draggedThreadKey,
             activeSection: draggedFromSection,
+            movingThreads,
             activePinned: source.pinnedAt != null,
             activeSettled: source.settledOverride === "settled",
             supportsSettlement: serverConfigs.has(source.environmentId),
@@ -2111,6 +2103,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       {
         items: sidebarListItems,
         activationY: dragActivationY ?? null,
+        movingKeys: dragState?.keys,
       },
     );
   })();
@@ -2121,16 +2114,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const target =
       event.over === null
         ? null
-        : resolveSidebarDropTarget(sidebarListItems, activeKey, String(event.over.id));
+        : resolveSidebarDropTarget(
+            sidebarListItems,
+            activeKey,
+            String(event.over.id),
+            dragState?.keys,
+          );
     const activeThread = threadByKey.get(activeKey);
     if (activeSection === undefined || target === null || activeThread === undefined) return;
-    const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
+    if (dragState === null || movingThreads.length !== dragState.keys.length) return;
     const plan = planSidebarThreadDrop({
       activeKey,
       activeSection,
+      movingThreads,
       activePinned: activeThread.pinnedAt != null,
       activeSettled: activeThread.settledOverride === "settled",
-      supportsSettlement: serverConfigs.has(activeThread.environmentId),
+      supportsSettlement:
+        serverConfigs.get(activeThread.environmentId)?.environment.capabilities.threadSettlement ===
+        true,
       target,
       pinnedOrder: pinnedKeys,
       pinnedKeysById,
@@ -2141,8 +2142,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       activeTimeOrdered: workingShelfEnabled,
     });
     if (plan.kind === "none") return;
-    if (plan.kind === "settle" && settlingThreadKeysRef.current.has(activeKey)) return;
-    const assignments =
+    if (
+      plan.kind === "settle" &&
+      movingThreads.some(({ key }) => settlingThreadKeysRef.current.has(key))
+    )
+      return;
+    const plannedAssignments =
       plan.kind === "pin"
         ? [
             ...(plan.orderKey === undefined ? [] : [{ id: activeKey, orderKey: plan.orderKey }]),
@@ -2151,111 +2156,84 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         : plan.kind === "reorder-pinned" || plan.kind === "move-active"
           ? plan.assignments
           : [];
+    const assignedKeys = new Map(plannedAssignments.map(({ id, orderKey }) => [id, orderKey]));
+    const assignments = [...assignedKeys].map(([id, orderKey]) => ({ id, orderKey }));
+    // A drop rewrites the dragged row and every row it renumbers, so all of
+    // them must be writable before any of them changes.
     if (
       !checkThreadOperations(
-        [activeKey, ...assignments.map(({ id }) => id)].flatMap((key) => {
-          const thread = threadByKey.get(key);
-          return thread ? [thread] : [];
-        }),
+        [...movingThreads.map((thread) => thread.key), ...assignments.map(({ id }) => id)].flatMap(
+          (key) => {
+            const thread = threadByKey.get(key);
+            return thread ? [thread] : [];
+          },
+        ),
       )
     )
       return;
     const drop = {
-      key: activeKey,
-      sourceSection: activeSection,
+      sourceSections: new Map(movingThreads.map(({ key, section }) => [key, section])),
+      writesPending: true,
       section: target.section,
       occurredAt: new Date().toISOString(),
       clearsSnooze:
         plan.kind === "pin" ||
         plan.kind === "settle" ||
-        (plan.kind === "move-active" && plan.unsnooze),
+        movingThreads.some(({ section }) => section === "snoozed"),
       order: plan.kind === "settle" ? null : plan.order,
       keysAtDrop: target.section === "active" ? activeKeysById : pinnedKeysById,
-      assignedKeys: new Map(assignments.map(({ id, orderKey }) => [id, orderKey])),
+      assignedKeys,
     };
     setOptimisticDrop(drop);
-    void (async () => {
-      const run = async (
-        operation: Promise<AtomCommandResult<unknown, unknown>>,
-        title: string,
-      ) => {
-        const result = await operation;
-        if (result._tag === "Success") return true;
-        setOptimisticDrop((current) => (current === drop ? null : current));
-        if (!isAtomCommandInterrupted(result)) {
-          const error = squashAtomCommandFailure(result);
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title,
-              description: thrownErrorMessage(error, m) ?? gt("An error occurred."),
-            }),
-          );
-        }
-        return false;
-      };
-      switch (plan.kind) {
-        case "settle": {
-          settlingThreadKeysRef.current.add(activeKey);
-          const navigateAfterSettle = planForwardNavigation(activeKey);
-          const settled = await run(settleThread(threadRef), gt("Failed to settle thread")).finally(
-            () => settlingThreadKeysRef.current.delete(activeKey),
-          );
-          if (
-            settled &&
-            shouldNavigateAfterThreadPark({
-              threadKey: activeKey,
-              currentThreadKey: readRouteThreadKey(router),
-              action: "settle",
-              now: new Date().toISOString(),
-              thread: readThreadShell(threadRef),
-            })
-          )
-            navigateAfterSettle?.();
-          return;
-        }
-        case "move-active":
-          if (plan.unpin && !(await run(unpinThread(threadRef), gt("Failed to unpin thread"))))
-            return;
-          if (
-            plan.unsettle &&
-            !(await run(unsettleThread(threadRef), gt("Failed to un-settle thread")))
-          )
-            return;
-          if (plan.unsnooze && !(await run(unsnoozeThread(threadRef), gt("Failed to wake thread"))))
-            return;
-          break;
-        case "pin":
-          if (
-            !(await run(
-              pinThread(threadRef, plan.orderKey === undefined ? {} : { orderKey: plan.orderKey }),
-              gt("Failed to pin thread"),
-            ))
-          )
-            return;
-          break;
-        case "reorder-pinned":
-          break;
-      }
-      const keyWrites = plan.kind === "pin" ? plan.extraAssignments : plan.assignments;
-      for (const assignment of keyWrites) {
-        const thread = threadByKey.get(assignment.id);
-        if (thread === undefined) continue;
+    const movingKeys = new Set(movingThreads.map(({ key }) => key));
+    const currentKey = readRouteThreadKey(router);
+    const navigateAfterSettle =
+      plan.kind === "settle" && currentKey !== null && movingKeys.has(currentKey)
+        ? planForwardNavigation(currentKey, movingKeys)
+        : undefined;
+    void executeSidebarThreadDrop({
+      drop,
+      movingThreads,
+      threadByKey,
+      assignments,
+      settlingThreadKeys: settlingThreadKeysRef.current,
+      setOptimisticDrop,
+      actions: {
+        settleThread,
+        unpinThread,
+        unsettleThread,
+        unsnoozeThread,
+        pinThread,
+        reorderActiveThread,
+        reorderPinnedThread,
+      },
+      reportFailure: (title, error) => {
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title,
+            description: thrownErrorMessage(error, m) ?? gt("An error occurred."),
+          }),
+        );
+      },
+      onSuccess: () => {
+        if (plan.kind !== "settle" || currentKey === null) return;
+        const currentThread = threadByKey.get(currentKey);
         if (
-          !(await run(
-            (plan.kind === "move-active" ? reorderActiveThread : reorderPinnedThread)(
-              scopeThreadRef(thread.environmentId, thread.id),
-              assignment.orderKey,
-            ),
-            plan.kind === "move-active"
-              ? gt("Failed to reorder active threads")
-              : gt("Failed to reorder pinned threads"),
-          ))
+          currentThread &&
+          shouldNavigateAfterThreadPark({
+            threadKey: currentKey,
+            currentThreadKey: readRouteThreadKey(router),
+            action: "settle",
+            now: new Date().toISOString(),
+            thread: readThreadShell(scopeThreadRef(currentThread.environmentId, currentThread.id)),
+          })
         )
-          return;
-      }
-    })();
+          navigateAfterSettle?.();
+      },
+    });
   };
+
   const performSnooze = async (
     threadRef: ScopedThreadRef,
     preset: Pick<SnoozePreset, "snoozedUntil">,
@@ -3497,6 +3475,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               dragState?.activeKey === threadKey
                                 ? resolveSidebarDropVerb(dragState.activeSection, dragTargetSection)
                                 : null
+                            }
+                            dragSelectionCount={
+                              dragState?.activeKey === threadKey ? dragState.keys.length : undefined
                             }
                             dragOverPinned={
                               dragState?.activeKey === threadKey && dragTargetSection === "pinned"

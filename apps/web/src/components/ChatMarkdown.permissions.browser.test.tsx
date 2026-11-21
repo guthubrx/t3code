@@ -323,3 +323,23 @@ it("preserves keyboard activation of a file-options button", async () => {
   await userEvent.click(button);
   await vi.waitFor(() => expect(state.choose.mock.lastCall?.[2]).toBe("mouse"));
 });
+
+it("rend le transcript distant inerte sans liens ni médias actifs", async () => {
+  const runShell = vi.fn();
+  const screen = await render(
+    <ChatMarkdown
+      cwd="/work"
+      inert
+      onRunShellCommand={runShell}
+      text={
+        '[local](/etc/passwd) [PR](https://github.com/example/repo/pull/42) ![remote](https://example.test/image.png)\n\n<img src="https://example.test/inline.png" />\n\n```sh\necho unsafe\n```'
+      }
+      threadRef={threadRef}
+    />,
+  );
+  expect(screen.container.querySelectorAll("a, img")).toHaveLength(0);
+  expect(state.openEditor).not.toHaveBeenCalled();
+  expect(state.openFile).not.toHaveBeenCalled();
+  expect(state.openExternal).not.toHaveBeenCalled();
+  expect(runShell).not.toHaveBeenCalled();
+});

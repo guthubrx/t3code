@@ -642,6 +642,10 @@
     "./paletteSearchCopy": {
       "types": "./src/paletteSearchCopy.ts",
       "import": "./src/paletteSearchCopy.ts"
+    },
+    "./subagentTitle": {
+      "types": "./src/subagentTitle.ts",
+      "import": "./src/subagentTitle.ts"
     }
   },
   "scripts": {

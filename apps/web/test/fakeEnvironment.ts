@@ -225,6 +225,10 @@ function run(
 }
 
 export interface FakeThread {
+  readonly native?: Pick<
+    OrchestrationV2ThreadShell,
+    "bridgetTaskRef" | "bridgetTask" | "bridgetLineage"
+  >;
   /** Makes this a side chat of that thread. */
   readonly sideChatOf?: ThreadId;
   /** Makes this a subagent the provider started under that thread, which takes no messages. */
@@ -317,6 +321,7 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
   const latest = thread.runs.at(-1);
   const modelSelection = thread.modelSelection ?? MODEL;
   return {
+    ...thread.native,
     id: thread.id,
     projectId: PROJECT_ID,
     title: thread.title,
@@ -370,6 +375,7 @@ function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
   );
   return {
     thread: {
+      ...thread.native,
       id: shell.id,
       projectId: shell.projectId,
       title: shell.title,
@@ -548,10 +554,12 @@ const handlers: Record<string, (input: never) => unknown> = {
   [WS_METHODS.subscribeServerConfig]: () =>
     subscribe([{ version: 1 as const, type: "snapshot" as const, config: serverConfig() }]),
 };
+let scenarioHandlers: Record<string, (input: never) => unknown> = {};
 
 // Unanswered calls stay pending, like a server that has not replied yet.
 const client = new Proxy(handlers, {
   get: (target, method: string) =>
+    scenarioHandlers[method] ??
     target[method] ??
     (() => {
       const rpc = WsRpcGroup.requests.get(method);
@@ -598,18 +606,50 @@ const encodedDescriptor = Schema.encodeSync(ExecutionEnvironmentDescriptor)(
 );
 
 /** Serves the environment's HTTP API and these threads until disposed. */
+export interface FakeEnvironmentOptions {
+  readonly acceptCommands?: boolean;
+  readonly keybindings?: ResolvedKeybindingsConfig;
+  readonly extraProjects?: ReadonlyArray<Pick<OrchestrationProjectShell, "id" | "title">>;
+  /** Commands left unanswered even when accepting, until `rejectPendingCommand`. */
+  readonly holdCommand?: (command: OrchestrationV2Command) => boolean;
+  readonly providers?: ReadonlyArray<unknown>;
+  readonly rpcHandlers?: Record<string, (input: never) => unknown>;
+}
+
 export function installFakeEnvironment(
   fixtures: ReadonlyArray<FakeThread>,
-  options?: {
-    readonly acceptCommands?: boolean;
-    readonly keybindings?: ResolvedKeybindingsConfig;
-    readonly extraProjects?: ReadonlyArray<Pick<OrchestrationProjectShell, "id" | "title">>;
-    /** Commands left unanswered even when accepting, until `rejectPendingCommand`. */
-    readonly holdCommand?: (command: OrchestrationV2Command) => boolean;
-    readonly providers?: ReadonlyArray<unknown>;
-  },
+  options?: FakeEnvironmentOptions,
+): Disposable;
+export function installFakeEnvironment(
+  fixtures: ReadonlyArray<FakeThread>,
+  rpcHandlers: Record<string, (input: never) => unknown>,
+): Disposable;
+export function installFakeEnvironment(
+  fixtures: ReadonlyArray<FakeThread>,
+  optionsOrHandlers?: FakeEnvironmentOptions | Record<string, (input: never) => unknown>,
 ): Disposable {
+  const isRpcHandlerMap =
+    optionsOrHandlers !== undefined &&
+    Object.entries(optionsOrHandlers).some(
+      ([key, value]) => key !== "holdCommand" && typeof value === "function",
+    );
+  const options = isRpcHandlerMap
+    ? undefined
+    : (optionsOrHandlers as
+        | {
+            readonly acceptCommands?: boolean;
+            readonly keybindings?: ResolvedKeybindingsConfig;
+            readonly extraProjects?: ReadonlyArray<Pick<OrchestrationProjectShell, "id" | "title">>;
+            readonly holdCommand?: (command: OrchestrationV2Command) => boolean;
+            readonly providers?: ReadonlyArray<unknown>;
+            readonly rpcHandlers?: Record<string, (input: never) => unknown>;
+          }
+        | undefined);
+  const rpcHandlers = isRpcHandlerMap
+    ? (optionsOrHandlers as Record<string, (input: never) => unknown>)
+    : (options?.rpcHandlers ?? {});
   threads = fixtures;
+  scenarioHandlers = rpcHandlers;
   baseServerConfig = {
     ...makeServerConfig(
       options?.providers ?? [CODEX_PROVIDER],
@@ -656,6 +696,7 @@ export function installFakeEnvironment(
       holdCommand = () => false;
       pendingDispatches = [];
       pendingAssetUrls = [];
+      scenarioHandlers = {};
     },
   };
 }

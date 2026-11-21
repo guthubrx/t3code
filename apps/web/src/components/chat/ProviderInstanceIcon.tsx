@@ -111,7 +111,12 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
       } as CSSProperties)
     : undefined;
   const badgeContent = props.badgeContent ?? "initials";
-  const iconClassName = cn(props.size === "compact" && "size-3.5", props.iconClassName);
+  const iconClassName = cn(
+    props.size === "compact" && "size-3.5",
+    props.iconClassName,
+    accentColor &&
+      "fill-(--provider-accent) text-(--provider-accent) grayscale-0 opacity-100 dark:fill-(--provider-accent)",
+  );
   const isAcpRegistry = props.driverKind === "acpRegistry";
   // A custom OpenAI-compatible endpoint has no brand: show its name, marked with the protocol.
   const isCustomEndpoint = props.driverKind === "openaiCompatible";

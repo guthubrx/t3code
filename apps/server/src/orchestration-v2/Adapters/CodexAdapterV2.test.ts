@@ -1,3 +1,4 @@
+import * as BridgetTestSessions from "../../bridget/BridgetSessions.testkit.ts";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
@@ -66,6 +67,8 @@ import * as Scope from "effect/Scope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import packageJson from "../../../package.json" with { type: "json" };
+import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
+import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -186,7 +189,8 @@ describe("CodexAdapterV2 runtime policy", () => {
             assert.equal(params.effort, reasoningEffort);
             // Some Responses providers reject `detailed`; `auto` is the most detailed a model supports.
             assert.equal(params.summary, "auto");
-            assert.equal(params.additionalContext !== undefined, hasT3Mcp === true);
+            assert.isDefined(params.additionalContext);
+            assert.equal(params.additionalContext?.t3_code_tools !== undefined, hasT3Mcp === true);
           }
         }
       }),
@@ -262,7 +266,8 @@ describe("CodexAdapterV2 runtime policy", () => {
       assert.deepEqual((yield* build("approval-required")).sandboxPolicy, { type: "readOnly" });
       assert.deepEqual((yield* build("full-access")).sandboxPolicy, { type: "dangerFullAccess" });
       // The folder list reaches the model without T3 Code's MCP tools.
-      assert.deepEqual(Object.keys(autoAcceptEdits.additionalContext ?? {}), ["t3_code_workspace"]);
+      assert.isDefined(autoAcceptEdits.additionalContext?.["t3_code_workspace"]);
+      assert.isUndefined(autoAcceptEdits.additionalContext?.["t3_code_tools"]);
       assert.include(
         autoAcceptEdits.additionalContext?.["t3_code_workspace"]?.value,
         "- api (Git repository): /work/api",
@@ -310,9 +315,13 @@ describe("CodexAdapterV2 runtime policy", () => {
         modelSelection,
         appContext,
       });
-      assert.deepEqual(alone.additionalContext, {
-        "mcp_app_todos_list_todos_item-1": { kind: "untrusted", value: "Filtered to overdue" },
+      assert.deepEqual(alone.additionalContext?.["mcp_app_todos_list_todos_item-1"], {
+        kind: "untrusted",
+        value: "Filtered to overdue",
       });
+      assert.include(orchestrationText(alone.additionalContext), "preference is off for this turn");
+      assert.isUndefined(alone.additionalContext!.t3_code_tools);
+      // Alongside T3's own context, both are kept.
       const withT3 = yield* CodexAdapterV2.buildCodexTurnStartParams({
         nativeThreadId: "native-app-context",
         codexInput: [{ type: "text", text: "what's on my list?" }],
@@ -326,6 +335,29 @@ describe("CodexAdapterV2 runtime policy", () => {
         value: "Filtered to overdue",
       });
       assert.isDefined(withT3.additionalContext?.["t3_code_runtime"]);
+    }),
+  );
+
+  it.effect("SPEC169 carries a blocked preference even without any T3 MCP configuration", () =>
+    Effect.gen(function* () {
+      for (const hasT3Mcp of [false, true]) {
+        const params = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native169",
+          codexInput: [{ type: "text", text: "delegate" }],
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "parent" },
+          hasT3Mcp,
+          bridgetDelegationPreference: "prefer",
+          hasBridgetMcp: false,
+        });
+        assert.include(orchestrationText(params.additionalContext), "preference: blocked");
+        assert.equal(params.additionalContext!.t3_code_orchestration_01!.kind, "application");
+        if (!hasT3Mcp) assert.isUndefined(params.additionalContext!.t3_code_tools);
+        assert.notInclude(
+          orchestrationText(params.additionalContext),
+          "Prefer native subagent tools",
+        );
+      }
     }),
   );
 });
@@ -405,6 +437,10 @@ describe("CodexAdapterV2 native protocol logging", () => {
             threadId: "native-1",
             id: "evt-1",
             http_headers: { Authorization: "Bearer secret-codex-token" },
+            env: {
+              BRIDGET_T3_MCP_ENDPOINT: "http://127.0.0.1:43123/mcp",
+              BRIDGET_T3_MCP_AUTHORIZATION: "Bearer private-bridge-token",
+            },
             usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
           },
         },
@@ -432,6 +468,10 @@ describe("CodexAdapterV2 native protocol logging", () => {
               threadId: "native-1",
               id: "evt-1",
               http_headers: { Authorization: "[REDACTED]" },
+              env: {
+                BRIDGET_T3_MCP_ENDPOINT: "[REDACTED]",
+                BRIDGET_T3_MCP_AUTHORIZATION: "[REDACTED]",
+              },
               usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
             },
           },
@@ -941,7 +981,37 @@ function makeCodexReplayTranscript(input: {
     protocol: "codex.app-server",
     version: "0.144.0",
     scenario: input.scenario,
-    entries: input.entries,
+    // Legacy scenarios omit the now-required OFF reset. Keep strict frame comparison,
+    // while the dedicated resume oracle asserts its exact policy text independently.
+    entries: input.entries.map((entry) => {
+      if (entry.type !== "expect_outbound" || !Predicate.isObject(entry.frame)) return entry;
+      const frame = entry.frame;
+      if (
+        !("method" in frame) ||
+        frame.method !== "turn/start" ||
+        !("params" in frame) ||
+        !Predicate.isObject(frame.params)
+      )
+        return entry;
+      const params = frame.params;
+      if ("additionalContext" in params) return entry;
+      const model =
+        "model" in params && typeof params.model === "string" ? params.model : "gpt-5.4";
+      const reasoningEffort =
+        "effort" in params && typeof params.effort === "string" ? params.effort : undefined;
+      return {
+        ...entry,
+        frame: {
+          ...frame,
+          params: {
+            ...params,
+            additionalContext: buildCodexAdditionalContext({ model, reasoningEffort }, false, {
+              hasT3Mcp: false,
+            }),
+          },
+        },
+      };
+    }),
   };
 }
 
@@ -1102,8 +1172,8 @@ describe("CodexAdapterV2 process exit", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -1175,6 +1245,7 @@ describe("CodexAdapterV2 session initialize", () => {
   const openReplaySession = (
     transcript: CodexReplay.CodexAppServerReplayTranscript,
     beforeEmitInbound?: CodexReplay.CodexAppServerReplayDriver["beforeEmitInbound"],
+    environment: NodeJS.ProcessEnv = {},
     compatibility?: CodexAdapterV2.CodexAdapterV2Options["compatibility"],
   ) =>
     Effect.gen(function* () {
@@ -1186,7 +1257,7 @@ describe("CodexAdapterV2 session initialize", () => {
       const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
         instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CODEX_SETTINGS,
-        environment: {},
+        environment,
         ...(compatibility === undefined ? {} : { compatibility }),
         clientFactory: {
           open: (openInput) =>
@@ -1228,6 +1299,7 @@ describe("CodexAdapterV2 session initialize", () => {
         runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
       });
       return {
+        runtime,
         ensureThread: (threadId: string) =>
           runtime.ensureThread({
             threadId: ThreadId.make(threadId),
@@ -1241,6 +1313,372 @@ describe("CodexAdapterV2 session initialize", () => {
 
   const replayPreamble = (nativeThreadId: string) =>
     codexReplayPreamble({ nativeThreadId, nativeTurnId: "unused", prompt: "unused" });
+
+  it.effect("binds start, resume and fork to current identities in a shared app-server", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "148-mcp-" });
+      const scenario = "private-mcp-scope";
+      const threadId = ThreadId.make(`thread-${scenario}`);
+      const targetThreadId = ThreadId.make("thread-private-mcp-target");
+      const providerSessionId = `provider-session-${scenario}`;
+      const config = (token: string, tid: ThreadId = threadId) => ({
+        ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+        "shell_environment_policy.set.T3CODE_THREAD_ID": tid,
+        "mcp_servers.t3-code": {
+          tool_timeout_sec: 3900,
+          url: "http://127.0.0.1:43123/mcp",
+          http_headers: { Authorization: `Bearer ${token}` },
+          disabled_tools: ["t3_thread_wait", "delegate_task"],
+        },
+        "mcp_servers.t3-code-direct": {
+          tool_timeout_sec: 3900,
+          url: "http://127.0.0.1:43123/mcp",
+          http_headers: { Authorization: `Bearer ${token}` },
+          enabled_tools: ["t3_thread_wait", "delegate_task"],
+          omit_tools_from: ["code_mode", "deferred"],
+        },
+        "mcp_servers.bridget": {
+          tool_timeout_sec: 3700,
+          command: "/usr/bin/true",
+          args: ["mcp"],
+          env: {
+            HOME: home,
+            BRIDGET_HOME: `${home}/.cache/bridget-core`,
+            BRIDGET_SOCKET: `${home}/.cache/bridget-core/bridget.sock`,
+            T3CODE_HOME: home,
+            BRIDGET_T3_MCP_ENDPOINT: "http://127.0.0.1:43123/mcp",
+            BRIDGET_T3_MCP_AUTHORIZATION: `Bearer ${token}`,
+          },
+        },
+      });
+      const rpc = (
+        id: number,
+        method: string,
+        params: unknown,
+        result: unknown,
+      ): CodexReplay.CodexAppServerReplayEntry[] => [
+        { type: "expect_outbound", label: method, frame: { id, method, params } },
+        { type: "emit_inbound", label: method, frame: { id, result } },
+      ];
+      const read = (id: number) =>
+        rpc(
+          id,
+          "config/read",
+          { cwd: "/workspace", includeLayers: false },
+          {
+            config: { mcp_servers: { other: { command: "/custom/keep", enabled: false } } },
+            origins: {},
+          },
+        );
+      const nativeResult = (nativeThreadId: string) => {
+        const frame = replayPreamble(nativeThreadId)[4]!;
+        assert.ok(frame.type === "emit_inbound" && Predicate.isObject(frame.frame));
+        return frame.type === "emit_inbound" && Predicate.isObject(frame.frame)
+          ? frame.frame.result
+          : undefined;
+      };
+      const session = yield* openReplaySession(
+        makeCodexReplayTranscript({
+          scenario,
+          entries: [
+            ...replayPreamble("scope-root").slice(0, 3),
+            ...read(2),
+            ...rpc(
+              3,
+              "thread/start",
+              { config: config("scope-a"), cwd: "/workspace", model: "gpt-5.4" },
+              nativeResult("scope-root"),
+            ),
+            ...read(4),
+            ...rpc(
+              5,
+              "thread/resume",
+              { threadId: "scope-root", excludeTurns: true, config: config("scope-b") },
+              { thread: { id: "scope-root", updatedAt: 1782622450 } },
+            ),
+            ...read(6),
+            ...rpc(
+              7,
+              "thread/fork",
+              {
+                threadId: "scope-root",
+                excludeTurns: true,
+                cwd: "/workspace",
+                config: config("scope-target", targetThreadId),
+              },
+              nativeResult("scope-child"),
+            ),
+            ...read(8),
+            ...rpc(
+              9,
+              "thread/start",
+              {
+                config: config("scope-foreign", ThreadId.make("thread-foreign")),
+                cwd: "/workspace",
+                model: "gpt-5.4",
+              },
+              nativeResult("scope-foreign"),
+            ),
+            ...rpc(
+              10,
+              "thread/start",
+              { config: CodexAdapterV2.CODEX_THREAD_CONFIG, cwd: "/workspace", model: "gpt-5.4" },
+              nativeResult("scope-revoked"),
+            ),
+            ...read(11),
+            ...rpc(
+              12,
+              "thread/resume",
+              { threadId: "scope-root", excludeTurns: true, config: config("scope-remount") },
+              { thread: { id: "scope-root", updatedAt: 1782622450 } },
+            ),
+          ],
+        }),
+        undefined,
+        { HOME: home, PATH: "/usr/bin:/bin", T3CODE_BRIDGET_EXECUTABLE: "/usr/bin/true" },
+      );
+      const bind = (id: ThreadId, token: string, provider = providerSessionId) =>
+        McpProviderSession.setMcpProviderSession({
+          environmentId: EnvironmentId.make("scope-env"),
+          threadId: id,
+          providerSessionId: provider,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: `Bearer ${token}`,
+          browserToolsAvailable: false,
+          t3codeHome: home,
+        });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          McpProviderSession.clearMcpProviderSession(threadId);
+          McpProviderSession.clearMcpProviderSession(targetThreadId);
+        }),
+      );
+      bind(threadId, "scope-a");
+      const root = yield* session.ensureThread(threadId);
+      bind(threadId, "scope-b");
+      yield* session.runtime.resumeThread({
+        providerThread: root,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
+      bind(targetThreadId, "scope-target");
+      const fork = yield* session.runtime.forkThread({
+        sourceProviderThread: root,
+        targetThreadId,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
+      assert.equal(fork.appThreadId, targetThreadId);
+      bind(threadId, "scope-foreign", "foreign-provider-session");
+      yield* session.ensureThread(threadId);
+      McpProviderSession.clearMcpProviderSession(threadId);
+      yield* session.ensureThread(threadId);
+      bind(threadId, "scope-remount");
+      yield* session.runtime.resumeThread({
+        providerThread: root,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
+      assert.equal(session.initializeRequests(), 1);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
+          BridgetTestSessions.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("remounts a rotated private identity before the first resumed turn", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "166-mcp-" });
+      const scenario = "private-mcp-turn-remount";
+      const threadId = ThreadId.make(`thread-${scenario}`);
+      const nativeThreadId = "native-private-mcp-turn-remount";
+      const nativeTurnId = "turn-private-mcp-turn-remount";
+      const providerSessionId = `provider-session-${scenario}`;
+      const prompt = "Resume the existing work.";
+      const base = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt });
+      const config = (token: string, tid: ThreadId = threadId) => ({
+        ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+        "shell_environment_policy.set.T3CODE_THREAD_ID": tid,
+        "mcp_servers.t3-code": {
+          tool_timeout_sec: 3900,
+          url: "http://127.0.0.1:43123/mcp",
+          http_headers: { Authorization: `Bearer ${token}` },
+          disabled_tools: ["t3_thread_wait", "delegate_task"],
+        },
+        "mcp_servers.t3-code-direct": {
+          tool_timeout_sec: 3900,
+          url: "http://127.0.0.1:43123/mcp",
+          http_headers: { Authorization: `Bearer ${token}` },
+          enabled_tools: ["t3_thread_wait", "delegate_task"],
+          omit_tools_from: ["code_mode", "deferred"],
+        },
+        "mcp_servers.bridget": {
+          tool_timeout_sec: 3700,
+          command: "/usr/bin/true",
+          args: ["mcp"],
+          env: {
+            HOME: home,
+            BRIDGET_HOME: `${home}/.cache/bridget-core`,
+            BRIDGET_SOCKET: `${home}/.cache/bridget-core/bridget.sock`,
+            T3CODE_HOME: home,
+            BRIDGET_T3_MCP_ENDPOINT: "http://127.0.0.1:43123/mcp",
+            BRIDGET_T3_MCP_AUTHORIZATION: `Bearer ${token}`,
+          },
+        },
+      });
+      const rpc = (
+        id: number,
+        method: string,
+        params: unknown,
+        result: unknown,
+      ): CodexReplay.CodexAppServerReplayEntry[] => [
+        { type: "expect_outbound", label: method, frame: { id, method, params } },
+        { type: "emit_inbound", label: method, frame: { id, result } },
+      ];
+      const read = (id: number) =>
+        rpc(
+          id,
+          "config/read",
+          { cwd: "/workspace", includeLayers: false },
+          { config: { mcp_servers: {} }, origins: {} },
+        );
+      const nativeResult = base[4];
+      assert.ok(nativeResult?.type === "emit_inbound" && Predicate.isObject(nativeResult.frame));
+      if (nativeResult.type !== "emit_inbound" || !Predicate.isObject(nativeResult.frame)) return;
+      const turnStartParams = yield* CodexAdapterV2.buildCodexTurnStartParams({
+        nativeThreadId,
+        codexInput: [{ type: "text", text: prompt }],
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        hasT3Mcp: true,
+        browserToolsAvailable: false,
+        deviceToolsAvailable: false,
+      });
+      const session = yield* openReplaySession(
+        makeCodexReplayTranscript({
+          scenario,
+          entries: [
+            ...base.slice(0, 3),
+            ...read(2),
+            ...rpc(
+              3,
+              "thread/start",
+              { config: config("identity-a"), cwd: "/workspace", model: "gpt-5.4" },
+              nativeResult.frame.result,
+            ),
+            ...read(4),
+            ...rpc(
+              5,
+              "thread/resume",
+              {
+                threadId: nativeThreadId,
+                excludeTurns: true,
+                config: config("identity-b"),
+                cwd: "/workspace",
+              },
+              { thread: { id: nativeThreadId, updatedAt: 1782622450 } },
+            ),
+            ...rpc(6, "turn/start", turnStartParams, {
+              turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+            }),
+            ...read(7),
+            {
+              type: "expect_outbound",
+              label: "failed private remount",
+              frame: {
+                id: 8,
+                method: "thread/resume",
+                params: {
+                  threadId: nativeThreadId,
+                  excludeTurns: true,
+                  config: config("identity-c"),
+                  cwd: "/workspace",
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "failed private remount",
+              frame: { id: 8, error: { code: -32000, message: "resume refused" } },
+            },
+          ],
+        }),
+        undefined,
+        { HOME: home, PATH: "/usr/bin:/bin", T3CODE_BRIDGET_EXECUTABLE: "/usr/bin/true" },
+      );
+      const bind = (token: string) => {
+        const credential = {
+          environmentId: EnvironmentId.make("remount-env"),
+          threadId,
+          providerSessionId,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: `Bearer ${token}`,
+          browserToolsAvailable: false,
+          t3codeHome: home,
+        };
+        McpProviderSession.setMcpProviderSession(credential);
+        return credential;
+      };
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => McpProviderSession.clearMcpProviderSession(threadId)),
+      );
+      const identityA = bind("identity-a");
+      const providerThread = yield* session.ensureThread(threadId);
+      const identityB = bind("identity-b");
+      const turnInput = makeCodexTestTurnInput({
+        threadId,
+        providerThread,
+        now: yield* DateTime.now,
+        attemptId: RunAttemptId.make("attempt-private-mcp-turn-remount"),
+        text: prompt,
+      });
+
+      yield* session.runtime.startTurn(turnInput);
+
+      assert.deepEqual(
+        yield* Effect.promise(() =>
+          McpProviderSession.readMcpProviderPermissions(identityA, turnInput.runId, {
+            attemptId: turnInput.attemptId,
+            providerThreadId: providerThread.id,
+          }),
+        ),
+        { status: "unavailable" },
+      );
+      const currentPermissions = yield* Effect.promise(() =>
+        McpProviderSession.readMcpProviderPermissions(identityB, turnInput.runId, {
+          attemptId: turnInput.attemptId,
+          providerThreadId: providerThread.id,
+        }),
+      );
+      assert.equal(currentPermissions.status, "valid");
+
+      bind("identity-c");
+      const failedTurn = makeCodexTestTurnInput({
+        threadId,
+        providerThread,
+        now: yield* DateTime.now,
+        attemptId: RunAttemptId.make("attempt-private-mcp-turn-remount-failure"),
+        text: "Retry after another rotation.",
+      });
+      assert.equal((yield* Effect.exit(session.runtime.startTurn(failedTurn)))._tag, "Failure");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
+          BridgetTestSessions.layer,
+        ),
+      ),
+    ),
+  );
 
   it.effect("sends one initialize when two threads start on a fresh session at once", () =>
     Effect.gen(function* () {
@@ -1300,8 +1738,8 @@ describe("CodexAdapterV2 session initialize", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -1337,8 +1775,8 @@ describe("CodexAdapterV2 session initialize", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -1369,6 +1807,7 @@ describe("CodexAdapterV2 session initialize", () => {
           ],
         }),
         undefined,
+        {},
         (version) =>
           Effect.succeed(
             resolveProviderCompatibility(
@@ -1390,8 +1829,8 @@ describe("CodexAdapterV2 session initialize", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -1412,6 +1851,7 @@ describe("CodexAdapterV2 session initialize", () => {
                 Effect.andThen(Effect.never),
               )
             : Effect.void,
+        {},
         () => Effect.die("initialize never answers"),
       ).pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
       yield* Deferred.await(initializeAwaitingResponse);
@@ -1424,8 +1864,8 @@ describe("CodexAdapterV2 session initialize", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -1473,8 +1913,8 @@ describe("CodexAdapterV2 session initialize", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -1524,8 +1964,8 @@ describe("CodexAdapterV2 session initialize", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -1828,8 +2268,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -1903,8 +2343,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -1998,8 +2438,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -2089,8 +2529,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -2162,8 +2602,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -2230,8 +2670,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -2334,8 +2774,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -2449,8 +2889,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -2542,8 +2982,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -2604,8 +3044,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -2775,8 +3215,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -2884,8 +3324,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -2995,8 +3435,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -3091,8 +3531,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -3240,8 +3680,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -3327,8 +3767,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -3393,8 +3833,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -3502,8 +3942,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -3598,8 +4038,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -3711,8 +4151,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -3921,8 +4361,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -3957,10 +4397,66 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ...entries.slice(0, 5),
           {
             type: "expect_outbound",
-            label: "context turn",
-            frame: { id: 3, method: "turn/start", params },
+            label: "read config before context remount",
+            frame: {
+              id: 3,
+              method: "config/read",
+              params: { cwd: "/workspace", includeLayers: false },
+            },
           },
-          ...entries.slice(6),
+          {
+            type: "emit_inbound",
+            label: "read config before context remount",
+            frame: { id: 3, result: { config: { mcp_servers: {} }, origins: {} } },
+          },
+          {
+            type: "expect_outbound",
+            label: "remount context identity",
+            frame: {
+              id: 4,
+              method: "thread/resume",
+              params: {
+                threadId: nativeThreadId,
+                excludeTurns: true,
+                cwd: "/workspace",
+                model: "gpt-5.4",
+                config: {
+                  ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+                  mcp_servers: {
+                    "t3-code": {
+                      tool_timeout_sec: 3900,
+                      url: "http://127.0.0.1:43123/mcp",
+                      http_headers: { Authorization: "Bearer test" },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          {
+            type: "emit_inbound",
+            label: "remount context identity",
+            frame: {
+              id: 4,
+              result: { thread: { id: nativeThreadId, updatedAt: 1782622450 } },
+            },
+          },
+          {
+            type: "expect_outbound",
+            label: "context turn",
+            frame: { id: 5, method: "turn/start", params },
+          },
+          {
+            type: "emit_inbound",
+            label: "context turn",
+            frame: {
+              id: 5,
+              result: {
+                turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+              },
+            },
+          },
+          entries[7]!,
           {
             type: "emit_inbound",
             label: "compacted",
@@ -3988,7 +4484,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             type: "expect_outbound",
             label: "restore context",
             frame: {
-              id: 4,
+              id: 6,
               method: "thread/inject_items",
               params: {
                 threadId: nativeThreadId,
@@ -4000,7 +4496,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               },
             },
           },
-          { type: "emit_inbound", label: "restored", frame: { id: 4, result: {} } },
+          { type: "emit_inbound", label: "restored", frame: { id: 6, result: {} } },
         ],
       });
       // Codex queues items injected mid-turn as pending input and samples again.
@@ -4048,7 +4544,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       yield* (yield* McpProviderSessions.McpProviderSessions).set({
         environmentId: EnvironmentId.make("test"),
         threadId: harness.threadId,
-        providerSessionId: "context-session",
+        providerSessionId: "provider-session-restore-context",
         providerInstanceId: ProviderInstanceId.make("codex"),
         endpoint: "http://127.0.0.1:43123/mcp",
         authorizationHeader: "Bearer test",
@@ -4076,12 +4572,111 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "SPEC169 R2 sends OFF after native resume with an empty application-context cache",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const nativeThreadId = "native-policy169-restored";
+          const nativeTurnId = "native-policy169-restored-turn";
+          const entries = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Continue" });
+          const params = yield* CodexAdapterV2.buildCodexTurnStartParams({
+            nativeThreadId,
+            codexInput: [{ type: "text", text: "Continue" }],
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            hasT3Mcp: false,
+            bridgetDelegationPreference: "off",
+          });
+          assert.include(
+            orchestrationText(params.additionalContext),
+            "preference is off for this turn",
+          );
+          assert.isUndefined(params.additionalContext!.t3_code_tools);
+          const transcript = makeCodexReplayTranscript({
+            scenario: "policy169-restored-off",
+            entries: [
+              ...entries.slice(0, 5),
+              {
+                type: "expect_outbound",
+                label: "resume existing native policy",
+                frame: {
+                  id: 3,
+                  method: "thread/resume",
+                  params: {
+                    threadId: nativeThreadId,
+                    excludeTurns: true,
+                    config: CodexAdapterV2.CODEX_THREAD_CONFIG,
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: { id: 3, result: { thread: { id: nativeThreadId, updatedAt: 1782622450 } } },
+              },
+              {
+                type: "expect_outbound",
+                label: "replace persisted policy with OFF",
+                frame: { id: 4, method: "turn/start", params },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  id: 4,
+                  result: { turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }) },
+                },
+              },
+              entries[7]!,
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                  },
+                },
+              },
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(transcript);
+          const resumed = yield* harness.runtime.resumeThread({
+            providerThread: harness.providerThread,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          yield* harness.runtime.startTurn({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: resumed,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("policy169-restored-off"),
+              text: "Continue",
+            }),
+            bridgetDelegationPreference: "off",
+            runOrdinal: 8,
+            providerTurnOrdinal: 8,
+          });
+          yield* harness.firstTerminal;
+          assert.equal(harness.terminalEvents()[0]?.status, "completed");
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
+              BridgetTestSessions.layer,
+            ),
+          ),
+        ),
+      ),
   );
 
   it.effect("compacts Codex with the native RPC and completes the compaction turn", () =>
@@ -4159,8 +4754,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -4329,8 +4924,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -4444,8 +5039,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -4556,8 +5151,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -4688,8 +5283,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -4789,8 +5384,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -5284,8 +5879,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -5354,8 +5949,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -5533,8 +6128,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -5634,8 +6229,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -5803,8 +6398,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -6009,8 +6604,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -6133,8 +6728,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -6288,8 +6883,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -6324,8 +6919,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -6459,8 +7054,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -6542,8 +7137,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -6592,8 +7187,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -6725,8 +7320,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -6885,8 +7480,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -7403,8 +7998,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -7642,8 +8237,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -7756,8 +8351,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -7885,8 +8480,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -8467,8 +9062,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -8620,8 +9215,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -8707,8 +9302,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -8812,8 +9407,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9034,8 +9629,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -9107,8 +9702,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9174,8 +9769,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9423,8 +10018,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -9641,8 +10236,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9797,8 +10392,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -9917,8 +10512,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -9992,8 +10587,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -10109,8 +10704,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -10190,8 +10785,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -10280,8 +10875,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -10378,8 +10973,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -10444,8 +11039,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -10606,8 +11201,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -10763,8 +11358,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -10878,8 +11473,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -11034,8 +11629,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -11113,8 +11708,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -11294,8 +11889,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
+          BridgetTestSessions.layer,
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
           NodeCrypto.layer,
         ),
       ),
@@ -11457,8 +12052,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -11496,8 +12091,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -11558,8 +12153,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -11655,8 +12250,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -11741,8 +12336,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -11809,8 +12404,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -11840,12 +12435,40 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           scenario: "goal-paused-for-wake",
           entries: [
             ...sessionStart,
-            yield* turnStart(3, "Delegate and wait"),
+            ...request(
+              3,
+              "thread/resume",
+              {
+                threadId: nativeThreadId,
+                excludeTurns: true,
+                cwd: "/workspace",
+                model: "gpt-5.4",
+                config: {
+                  ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+                  "shell_environment_policy.set.T3CODE_THREAD_ID": "thread-goal-paused-for-wake",
+                  "mcp_servers.t3-code": {
+                    tool_timeout_sec: 3900,
+                    url: "http://127.0.0.1:43123/mcp",
+                    http_headers: { Authorization: "Bearer test" },
+                    disabled_tools: ["t3_thread_wait", "delegate_task"],
+                  },
+                  "mcp_servers.t3-code-direct": {
+                    tool_timeout_sec: 3900,
+                    url: "http://127.0.0.1:43123/mcp",
+                    http_headers: { Authorization: "Bearer test" },
+                    enabled_tools: ["t3_thread_wait", "delegate_task"],
+                    omit_tools_from: ["code_mode", "deferred"],
+                  },
+                },
+              },
+              { thread: { id: nativeThreadId, updatedAt: 1782622450 } },
+            ),
+            yield* turnStart(4, "Delegate and wait"),
             ...withReplayRequestId(
               codexReplayPreamble({ nativeThreadId, nativeTurnId: "goal-turn", prompt: "" }).slice(
                 6,
               ),
-              3,
+              4,
             ),
             notification("goal active", "thread/goal/updated", {
               threadId: nativeThreadId,
@@ -11862,12 +12485,6 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               turn: makeCodexReplayTurn({ id: "goal-turn-2", status: "inProgress" }),
             }),
             ...request(
-              4,
-              "thread/goal/set",
-              { threadId: nativeThreadId, status: "paused" },
-              { goal: codexGoal("paused", 10) },
-            ),
-            ...request(
               5,
               "thread/goal/set",
               { threadId: nativeThreadId, status: "paused" },
@@ -11875,25 +12492,31 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             ),
             ...request(
               6,
+              "thread/goal/set",
+              { threadId: nativeThreadId, status: "paused" },
+              { goal: codexGoal("paused", 10) },
+            ),
+            ...request(
+              7,
               "turn/interrupt",
               { threadId: nativeThreadId, turnId: "goal-turn-2" },
               {},
             ),
             ...request(
-              7,
+              8,
               "thread/goal/get",
               { threadId: nativeThreadId },
               { goal: codexGoal("paused", 10) },
             ),
-            yield* turnStart(8, "Child finished"),
+            yield* turnStart(9, "Child finished"),
             ...withReplayRequestId(
               codexReplayPreamble({ nativeThreadId, nativeTurnId: "wake-turn", prompt: "" }).slice(
                 6,
               ),
-              8,
+              9,
             ),
             ...request(
-              9,
+              10,
               "thread/goal/set",
               { threadId: nativeThreadId, status: "active" },
               { goal: codexGoal("active", 10) },
@@ -11948,8 +12571,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12052,8 +12675,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12122,8 +12745,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12217,8 +12840,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12288,8 +12911,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12386,8 +13009,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           Effect.provide(
             Layer.mergeAll(
               IdAllocator.layer,
-              McpProviderSessions.layer,
-              NodeServices.layer,
+              BridgetTestSessions.layer,
+              Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
               NodeCrypto.layer,
             ),
           ),
@@ -12564,8 +13187,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12606,8 +13229,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12640,8 +13263,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12706,8 +13329,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
+            BridgetTestSessions.layer,
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
             NodeCrypto.layer,
           ),
         ),
@@ -12786,6 +13409,16 @@ describe("CodexAdapterV2 app-server process", () => {
         yield* Fiber.interrupt(rescue);
         assert.isFalse(rescued, "the app-server was stopped by its own kill deadline");
         assert.isFalse(yield* child.isRunning.pipe(Effect.orElseSucceed(() => true)));
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });
+
+function orchestrationText(
+  context: Record<string, { readonly value: string }> | undefined,
+): string {
+  return Object.entries(context ?? {})
+    .filter(([key]) => key.startsWith("t3_code_orchestration"))
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([, entry]) => entry.value)
+    .join("\n\n");
+}

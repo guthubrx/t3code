@@ -200,6 +200,79 @@ const decodeImportSource = Schema.decodeUnknownSync(AgentSessionImportSource);
 
 const encodeTranscriptRecord = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
+interface CodexSqliteMessage {
+  readonly role: "user" | "assistant";
+  readonly text: string;
+  readonly createdAtMs: number;
+}
+
+/**
+ * Codex 0.15+ home: sessions in SQLite, no rollout files. Only the columns the
+ * scanner reads are created, so the fixture documents the contract it relies on.
+ */
+const writeCodexSqliteThread = Effect.fn("AgentSessionScanner.test.writeCodexSqliteThread")(
+  function* (input: {
+    readonly homePath: string;
+    readonly threadId: string;
+    readonly cwd: string;
+    readonly messages: ReadonlyArray<CodexSqliteMessage>;
+    readonly archived?: boolean;
+  }) {
+    const path = yield* Path.Path;
+    yield* Effect.sync(() => {
+      const state = new NodeSqlite.DatabaseSync(path.join(input.homePath, "state_5.sqlite"));
+      try {
+        state.exec(
+          "create table if not exists threads (id text primary key, cwd text not null, archived integer not null default 0)",
+        );
+        state
+          .prepare("insert or replace into threads (id, cwd, archived) values (?, ?, ?)")
+          .run(input.threadId, input.cwd, input.archived ? 1 : 0);
+      } finally {
+        state.close();
+      }
+      const history = new NodeSqlite.DatabaseSync(
+        path.join(input.homePath, "thread_history_1.sqlite"),
+      );
+      try {
+        history.exec(
+          "create table if not exists thread_items (thread_id text not null, turn_id text not null, item_id text not null, rollout_ordinal integer not null, created_at_ms integer not null, item_json text not null, item_type text not null default '', primary key (thread_id, turn_id, item_id))",
+        );
+        const insert = history.prepare(
+          "insert or replace into thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type) values (?, ?, ?, ?, ?, ?, ?)",
+        );
+        const existing = history
+          .prepare("select count(*) as n from thread_items where thread_id = ?")
+          .get(input.threadId) as { readonly n: number };
+        let ordinal = Number(existing.n);
+        for (const message of input.messages) {
+          ordinal += 1;
+          const itemType = message.role === "user" ? "userMessage" : "agentMessage";
+          const itemJson =
+            message.role === "user"
+              ? encodeTranscriptRecord({
+                  type: itemType,
+                  id: `u-${ordinal}`,
+                  content: [{ type: "text", text: message.text }],
+                })
+              : encodeTranscriptRecord({ type: itemType, id: `a-${ordinal}`, text: message.text });
+          insert.run(
+            input.threadId,
+            `turn-${ordinal}`,
+            `item-${ordinal}`,
+            ordinal,
+            message.createdAtMs,
+            itemJson,
+            itemType,
+          );
+        }
+      } finally {
+        history.close();
+      }
+    });
+  },
+);
+
 function makeRecordLimitTranscript(cwd: string, overflow: boolean): string {
   const records =
     [
@@ -385,6 +458,163 @@ const layerReportingProcessRunner = (
   ).pipe(Layer.provide(ProcessRunner.layer), Layer.provide(NodeServices.layer));
 
 it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
+  describe("codex sqlite sessions", () => {
+    it.effect("discovers SQLite threads next to rollout files and skips archived ones", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const sqliteWorkspace = yield* makeTempDir("t3code-workspace-sqlite-");
+        const rolloutWorkspace = yield* makeTempDir("t3code-workspace-rollout-");
+        const archivedWorkspace = yield* makeTempDir("t3code-workspace-archived-");
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const lastMs = nowMs - 60_000;
+
+        yield* writeCodexSqliteThread({
+          homePath: codexHomePath,
+          threadId: "thread-sqlite",
+          cwd: sqliteWorkspace,
+          messages: [
+            { role: "user", text: "Bonjour", createdAtMs: lastMs - 5_000 },
+            { role: "assistant", text: "Salut", createdAtMs: lastMs },
+          ],
+        });
+        yield* writeCodexSqliteThread({
+          homePath: codexHomePath,
+          threadId: "thread-archived",
+          cwd: archivedWorkspace,
+          archived: true,
+          messages: [{ role: "user", text: "Ancien", createdAtMs: lastMs }],
+        });
+        yield* writeTranscript({
+          filePath: path.join(
+            codexHomePath,
+            "sessions",
+            "2026",
+            "01",
+            "05",
+            "rollout-2026-01-05T10-00-00-aaa.jsonl",
+          ),
+          contents: codexRolloutLine(rolloutWorkspace),
+          mtimeMs: Date.parse("2026-01-05T10:00:00.000Z"),
+        });
+
+        const result = yield* runScan({ claudeHomePath, codexHomePath });
+
+        expect(result.candidates).toEqual([
+          {
+            path: sqliteWorkspace,
+            title: path.basename(sqliteWorkspace),
+            sources: ["codex"],
+            threadCount: 1,
+            lastActiveAt: DateTime.formatIso(DateTime.makeUnsafe(lastMs)),
+            alreadyImported: false,
+            git: null,
+          },
+          {
+            path: rolloutWorkspace,
+            title: path.basename(rolloutWorkspace),
+            sources: ["codex"],
+            threadCount: 1,
+            lastActiveAt: "2026-01-05T10:00:00.000Z",
+            alreadyImported: false,
+            git: null,
+          },
+        ]);
+      }),
+    );
+
+    it.effect("imports a SQLite thread with its messages and resumable thread id", () =>
+      Effect.gen(function* () {
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const workspace = yield* makeTempDir("t3code-workspace-");
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const lastMs = nowMs - 60_000;
+
+        yield* writeCodexSqliteThread({
+          homePath: codexHomePath,
+          threadId: "01a0755e-317d-7723-baae-1050e16316f8",
+          cwd: workspace,
+          messages: [
+            { role: "user", text: "Regarde ce dépôt", createdAtMs: lastMs - 10_000 },
+            { role: "assistant", text: "C'est un lanceur.", createdAtMs: lastMs - 5_000 },
+            { role: "user", text: "Explique", createdAtMs: lastMs - 2_000 },
+            { role: "assistant", text: "Voilà.", createdAtMs: lastMs },
+          ],
+        });
+
+        const threads = yield* runRecentThreads({
+          claudeHomePath,
+          codexHomePath,
+          workspaceRoot: workspace,
+        });
+
+        expect(threads).toHaveLength(1);
+        const thread = threads[0]!;
+        expect(thread.source).toBe("codex");
+        expect(thread.providerSessionId).toBe("01a0755e-317d-7723-baae-1050e16316f8");
+        expect(thread.title).toBe("Regarde ce dépôt");
+        expect(thread.messages.map((message) => [message.role, message.text])).toEqual([
+          ["user", "Regarde ce dépôt"],
+          ["assistant", "C'est un lanceur."],
+          ["user", "Explique"],
+          ["assistant", "Voilà."],
+        ]);
+        expect(thread.messages[3]!.createdAt).toBe(DateTime.formatIso(DateTime.makeUnsafe(lastMs)));
+      }),
+    );
+
+    it.effect("sees a SQLite thread again once a message was appended", () =>
+      Effect.gen(function* () {
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const workspace = yield* makeTempDir("t3code-workspace-");
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const lastMs = nowMs - 60_000;
+        const write = (messages: ReadonlyArray<CodexSqliteMessage>) =>
+          writeCodexSqliteThread({
+            homePath: codexHomePath,
+            threadId: "thread-refresh",
+            cwd: workspace,
+            messages,
+          });
+        yield* write([{ role: "user", text: "Un", createdAtMs: lastMs - 1_000 }]);
+
+        const first = yield* runRecentThreadOutcomes({
+          claudeHomePath,
+          codexHomePath,
+          workspaceRoot: workspace,
+        });
+        expect(first.map((outcome) => outcome._tag)).toEqual(["Importable"]);
+        const source = first[0]!._tag === "Importable" ? first[0]!.source : null;
+        expect(source?.size).toBe(1);
+
+        const unchanged = yield* Effect.gen(function* () {
+          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+          return yield* scanner.recentThreads(workspace, source ? [source] : []).pipe(
+            Stream.runCollect,
+            Effect.map((outcomes) => Array.from(outcomes)),
+          );
+        }).pipe(Effect.provide(layerScannerTest({ claudeHomePath, codexHomePath })));
+        expect(unchanged.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
+
+        yield* write([{ role: "assistant", text: "Deux", createdAtMs: lastMs }]);
+        const changed = yield* Effect.gen(function* () {
+          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+          return yield* scanner.recentThreads(workspace, source ? [source] : []).pipe(
+            Stream.runCollect,
+            Effect.map((outcomes) => Array.from(outcomes)),
+          );
+        }).pipe(Effect.provide(layerScannerTest({ claudeHomePath, codexHomePath })));
+        expect(changed.map((outcome) => outcome._tag)).toEqual(["Importable"]);
+      }),
+    );
+  });
+
   describe("scan", () => {
     it.effect("reads Claude project cwds from transcripts, newest first", () =>
       Effect.gen(function* () {
@@ -1015,6 +1245,50 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         const result = yield* runScan({ claudeHomePath, codexHomePath, configBaseDir });
 
         expect(result.candidates.map((candidate) => candidate.path)).toEqual([workspace]);
+      }),
+    );
+
+    it.effect("keeps the home directory when it is a registered project", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const configBaseDir = yield* makeTempDir("t3code-scanner-base-");
+        const home = NodeOS.homedir();
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+
+        yield* writeTranscript({
+          filePath: path.join(claudeHomePath, "projects", "-home", "home-session.jsonl"),
+          contents: [
+            encodeTranscriptRecord({
+              type: "user",
+              cwd: home,
+              sessionId: "home-session",
+              timestamp: "2026-08-23T12:00:00.000Z",
+              message: { role: "user", content: "Sort my home directory" },
+            }),
+            encodeTranscriptRecord({
+              type: "assistant",
+              sessionId: "home-session",
+              timestamp: "2026-08-23T12:01:00.000Z",
+              message: { role: "assistant", content: [{ type: "text", text: "Done" }] },
+            }),
+          ].join("\n"),
+          mtimeMs: nowMs - 60 * 60 * 1000,
+        });
+
+        const input = {
+          claudeHomePath,
+          codexHomePath,
+          configBaseDir,
+          importedWorkspaceRoots: [home],
+        };
+        const result = yield* runScan(input);
+        expect(result.candidates.map((candidate) => candidate.path)).toEqual([home]);
+
+        const threads = yield* runRecentThreads({ ...input, workspaceRoot: home });
+        expect(threads).toHaveLength(1);
       }),
     );
 
@@ -2745,7 +3019,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         const record = (fields: Record<string, unknown>) =>
           encodeTranscriptRecord({ sessionId: "claude-long", ...fields });
         const longText = "x".repeat(64 * 1024);
-        const middleCount = 600;
+        const middleCount = 800;
         yield* writeTranscript({
           filePath: path.join(claudeHomePath, "projects", "-slug", "claude-long.jsonl"),
           contents: [
@@ -2754,7 +3028,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
               cwd: workspace,
               message: { role: "user", content: "First prompt" },
             }),
-            // 600 x 64 KiB exceeds the 32 MiB selected-history budget; the shown window fits.
+            // 800 x 64 KiB exceeds the 64 MiB selected-history budget; the shown window fits.
             ...Array.from({ length: middleCount }, (_, index) => {
               const role = index % 2 === 0 ? "assistant" : "user";
               return record({ type: role, message: { role, content: longText } });
@@ -2776,8 +3050,8 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         const thread = outcomes[0]?._tag === "Importable" ? outcomes[0].thread : undefined;
         expect(thread?.messages[0]).toMatchObject({ role: "user", text: "First prompt" });
         expect(thread?.messages.at(-1)).toMatchObject({ role: "user", text: "Latest prompt" });
-        expect(thread?.messages).toHaveLength(200);
-        expect(thread?.omittedMessageCount).toBe(middleCount + 2 - 200);
+        expect(thread?.messages).toHaveLength(400);
+        expect(thread?.omittedMessageCount).toBe(middleCount + 2 - 400);
       }),
     );
 
@@ -2791,8 +3065,8 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         const workspace = yield* makeTempDir("t3code-late-prompt-workspace-");
         const contents = [
           encodeTranscriptRecord({ type: "attachment", sessionId: "late-prompt", cwd: workspace }),
-          // The first prompt is still among the latest 200 messages after older replies drop out.
-          ...Array.from({ length: 250 }, (_, index) => {
+          // The first prompt is still among the latest 400 messages after older replies drop out.
+          ...Array.from({ length: 450 }, (_, index) => {
             const role = index < 60 || index % 2 === 1 ? "assistant" : "user";
             return encodeTranscriptRecord({
               type: role,
@@ -3224,7 +3498,7 @@ describe("parseAgentSessionTranscript", () => {
     },
   );
 
-  it.each([199, 200, 201, 205])(
+  it.each([399, 400, 401, 405])(
     "counts only omitted conversation messages for a %s-message Claude transcript",
     (count) => {
       const thread = AgentSessionScanner.parseAgentSessionTranscript({
@@ -3259,8 +3533,8 @@ describe("parseAgentSessionTranscript", () => {
         lastActiveAtMs: Date.parse("2026-08-24T12:00:00.000Z"),
       });
 
-      expect(thread?.omittedMessageCount).toBe(Math.max(0, count - 200));
-      expect(thread?.messages).toHaveLength(Math.min(200, count));
+      expect(thread?.omittedMessageCount).toBe(Math.max(0, count - 400));
+      expect(thread?.messages).toHaveLength(Math.min(400, count));
       expect(thread?.messages[0]?.text).toBe("Message 0");
       expect(thread?.messages.at(-1)?.text).toBe(`Message ${count - 1}`);
     },
@@ -3418,7 +3692,7 @@ describe("parseAgentSessionTranscript", () => {
     expect(thread?.title).toBe(title);
   });
 
-  it.each([199, 200])("keeps the canonical first prompt with %s later Codex messages", (count) => {
+  it.each([399, 400])("keeps the canonical first prompt with %s later Codex messages", (count) => {
     const canonicalPrompt = "\n  Keep the canonical prompt  \n";
     const canonicalTimestamp = "2026-08-24T10:01:00.000Z";
     const laterAssistantMessages = Array.from({ length: count }, (_, index) =>
@@ -3457,8 +3731,8 @@ describe("parseAgentSessionTranscript", () => {
       lastActiveAtMs: Date.parse("2026-08-24T12:00:00.000Z"),
     });
 
-    expect(thread?.omittedMessageCount).toBe(count - 199);
-    expect(thread?.messages).toHaveLength(200);
+    expect(thread?.omittedMessageCount).toBe(count - 399);
+    expect(thread?.messages).toHaveLength(400);
     expect(thread?.messages[0]).toMatchObject({
       role: "user",
       text: canonicalPrompt,
@@ -3469,7 +3743,7 @@ describe("parseAgentSessionTranscript", () => {
   it("restores the canonical first prompt when a later user message remains", () => {
     const canonicalPrompt = "\n  Keep the canonical prompt  \n";
     const canonicalTimestamp = "2026-08-24T10:01:00.000Z";
-    const assistantMessages = Array.from({ length: 198 }, (_, index) =>
+    const assistantMessages = Array.from({ length: 398 }, (_, index) =>
       encodeTranscriptRecord({
         type: "response_item",
         timestamp: `2026-08-24T11:${String(index % 60).padStart(2, "0")}:00.000Z`,
@@ -3521,7 +3795,7 @@ describe("parseAgentSessionTranscript", () => {
     });
 
     expect(thread?.omittedMessageCount).toBe(1);
-    expect(thread?.messages).toHaveLength(200);
+    expect(thread?.messages).toHaveLength(400);
     expect(thread?.messages[0]).toMatchObject({
       role: "user",
       text: canonicalPrompt,
@@ -3942,5 +4216,33 @@ describe("parseAgentSessionTranscript", () => {
         ? null
         : { title: thread.title, texts: thread.messages.map((message) => message.text) },
     ).toEqual(expected);
+  });
+
+  it("keeps the first prompt when later assistant output exceeds the message limit", () => {
+    const transcript = [
+      encodeTranscriptRecord({
+        type: "user",
+        sessionId: "claude-session",
+        message: { role: "user", content: "Keep this prompt" },
+      }),
+      ...Array.from({ length: 450 }, (_, index) =>
+        encodeTranscriptRecord({
+          type: "assistant",
+          message: { role: "assistant", content: `Assistant update ${index}` },
+        }),
+      ),
+    ].join("\n");
+
+    const thread = AgentSessionScanner.parseAgentSessionTranscript({
+      contents: transcript,
+      source: "claudeAgent",
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      fallbackSessionId: "fallback",
+      lastActiveAtMs: Date.parse("2026-08-24T12:00:00.000Z"),
+    });
+
+    expect(thread?.messages).toHaveLength(400);
+    expect(thread?.messages[0]?.text).toBe("Keep this prompt");
+    expect(thread?.messages.at(-1)?.text).toBe("Assistant update 449");
   });
 });
