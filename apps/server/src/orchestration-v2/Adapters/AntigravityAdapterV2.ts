@@ -43,6 +43,7 @@ import {
   makeAntigravityUserInputResponse,
   normalizeAntigravityToolCall,
 } from "../../provider/acp/AntigravityProtocol.ts";
+import { refreshBridgetMcpServer } from "../../bridget/BridgetMcp.ts";
 import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuthSupport.ts";
 import {
   AcpProviderCapabilitiesV2,
@@ -300,6 +301,30 @@ export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(fu
     instanceId: options.instanceId,
     flavor: makeAntigravityAcpAdapterFlavor({ ...options, ...services }),
     selfInvocation: options.selfInvocation,
+    resolveExtraMcpServers: (session) =>
+      refreshBridgetMcpServer(process.env, session, []).pipe(
+        Effect.provideService(FileSystem.FileSystem, services.fileSystem),
+        Effect.provideService(Path.Path, services.path),
+        Effect.map((mount) =>
+          mount.code === "ready"
+            ? {
+                servers: [
+                  {
+                    name: "bridget",
+                    command: mount.server.command,
+                    args: [...mount.server.args],
+                    env: [
+                      ...Object.entries(mount.server.env).map(([name, value]) => ({ name, value })),
+                      { name: "BRIDGET_MCP_COMPACT_SCHEMAS", value: "1" },
+                    ],
+                  },
+                ],
+                hasBridgetMcp: true,
+              }
+            : { servers: [], hasBridgetMcp: false },
+        ),
+        Effect.orElseSucceed(() => ({ servers: [], hasBridgetMcp: false })),
+      ),
     ...(options.nativeLogging === undefined ? {} : { nativeLogging: options.nativeLogging }),
     ...(options.continuationRequests === undefined
       ? {}

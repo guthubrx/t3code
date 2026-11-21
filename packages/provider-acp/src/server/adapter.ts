@@ -616,10 +616,18 @@ export interface AcpAdapterV2SubagentUpdate {
   readonly suppressNormalTool?: boolean;
 }
 
+export interface AcpExtraMcpServers {
+  readonly servers: ReadonlyArray<EffectAcpSchema.McpServer>;
+  readonly hasBridgetMcp: boolean;
+}
+
 export interface AcpAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly flavor: AcpAdapterV2Flavor;
   readonly selfInvocation: SelfInvocation;
+  readonly resolveExtraMcpServers?: (
+    session: McpProviderSession.McpProviderSessionConfig | undefined,
+  ) => Effect.Effect<AcpExtraMcpServers>;
   readonly clientTerminals?: {
     readonly environment?: NodeJS.ProcessEnv;
     readonly shellCommands?: boolean;
@@ -828,6 +836,7 @@ interface AcpMcpContext {
   readonly servers: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly acpServers: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly httpServers: ReadonlyArray<EffectAcpSchema.McpServer>;
+  readonly hasBridgetMcp: boolean;
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly endpoint?: string;
   readonly authorization?: string;
@@ -837,9 +846,12 @@ function acpMcpContext(
   session: McpProviderSession.McpProviderSessionConfig | undefined,
   self: SelfInvocation,
   mcpOverHttp: boolean | undefined,
+  extra?: AcpExtraMcpServers,
 ): AcpMcpContext {
+  const extraServers = extra?.servers ?? [];
+  const hasBridgetMcp = extra?.hasBridgetMcp === true;
   if (session === undefined) {
-    return { servers: [], acpServers: [], httpServers: [] };
+    return { servers: [], acpServers: [], httpServers: [], hasBridgetMcp: false };
   }
   // codex-acp 1.2.0 and pi-acp drop injected HTTP servers, so HTTP is opt-in per flavor.
   return {
@@ -854,8 +866,9 @@ function acpMcpContext(
           { name: "T3_ACP_MCP_AUTHORIZATION", value: session.authorizationHeader },
         ],
       },
+      ...extraServers,
     ],
-    acpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" }],
+    acpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" }, ...extraServers],
     httpServers:
       mcpOverHttp === true
         ? [
@@ -865,8 +878,10 @@ function acpMcpContext(
               url: session.endpoint,
               headers: [{ name: "Authorization", value: session.authorizationHeader }],
             },
+            ...extraServers,
           ]
         : [],
+    hasBridgetMcp,
     endpoint: session.endpoint,
     authorization: session.authorizationHeader,
     processEnvironment: {
@@ -1703,7 +1718,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
       ? Effect.succeed(acpMcpContext(undefined, self, flavor.mcpOverHttp))
       : mcpSessions
           .read(threadId)
-          .pipe(Effect.map((session) => acpMcpContext(session, self, flavor.mcpOverHttp)));
+          .pipe(
+            Effect.flatMap((session) =>
+              options.resolveExtraMcpServers === undefined || session === undefined
+                ? Effect.succeed(acpMcpContext(session, self, flavor.mcpOverHttp))
+                : options
+                    .resolveExtraMcpServers(session)
+                    .pipe(
+                      Effect.map((extra) =>
+                        acpMcpContext(session, self, flavor.mcpOverHttp, extra),
+                      ),
+                    ),
+            ),
+          );
   const driver = flavor.driver;
   const continuationRequests = options.continuationRequests;
   const postSettleContinuationEnabled =
@@ -7879,9 +7906,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         ) {
           const prompt: Array<EffectAcpSchema.ContentBlock> = [];
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+          const extraMcp =
+            options.resolveExtraMcpServers === undefined || mcpSession === undefined
+              ? undefined
+              : yield* options.resolveExtraMcpServers(mcpSession);
           const instructionState = {
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
+            hasBridgetMcp: extraMcp?.hasBridgetMcp === true,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             bridgetDelegationPreference: turnInput.bridgetDelegationPreference,
           } satisfies T3AcpInstructionState;

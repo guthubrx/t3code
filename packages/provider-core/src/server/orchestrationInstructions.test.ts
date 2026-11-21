@@ -173,9 +173,25 @@ describe("SPEC169 delegation guidance", () => {
       bridgetDelegationPreference: "off",
     } as const;
     const on = { ...off, bridgetDelegationPreference: "prefer" } as const;
+    const onMounted = { ...on, hasBridgetMcp: true } as const;
     assert.include(
       t3AcpPromptWithInstructions({ prompt: "Continue", state: on, previousState: off }),
       "preference: blocked",
+    );
+    const mountedPrompt = t3AcpPromptWithInstructions({
+      prompt: "Continue",
+      state: onMounted,
+      previousState: on,
+    });
+    assert.include(mountedPrompt, "preference: prefer");
+    assert.include(mountedPrompt, "bridget_auto_delegate");
+    assert.equal(
+      t3AcpPromptWithInstructions({
+        prompt: "Continue",
+        state: onMounted,
+        previousState: onMounted,
+      }),
+      "Continue",
     );
     assert.include(
       t3AcpPromptWithInstructions({ prompt: "Continue", state: off, previousState: on }),

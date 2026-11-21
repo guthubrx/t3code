@@ -127,6 +127,7 @@ Investigate with read-only actions and do not edit files or otherwise execute th
 export interface T3AcpInstructionState {
   readonly interactionMode: ProviderInteractionMode;
   readonly hasT3Mcp: boolean;
+  readonly hasBridgetMcp?: boolean | undefined;
   readonly bridgetDelegationPreference?: BridgetDelegationPreference | undefined;
   readonly hasDeviceTools?: boolean;
 }
@@ -142,6 +143,7 @@ export function t3AcpPromptWithInstructions(input: {
   if (
     input.previousState?.interactionMode === input.state.interactionMode &&
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
+    (input.previousState.hasBridgetMcp ?? false) === (input.state.hasBridgetMcp ?? false) &&
     (input.previousState.bridgetDelegationPreference ?? "off") ===
       (input.state.bridgetDelegationPreference ?? "off") &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools
@@ -154,7 +156,12 @@ export function t3AcpPromptWithInstructions(input: {
       : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
     ...(input.state.hasT3Mcp ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
     ...(input.state.hasT3Mcp || (input.state.bridgetDelegationPreference ?? "off") !== "off"
-      ? [t3OrchestrationInstructions({ ...input.state, hasBridgetMcp: false }).trim()]
+      ? [
+          t3OrchestrationInstructions({
+            ...input.state,
+            hasBridgetMcp: input.state.hasBridgetMcp ?? false,
+          }).trim(),
+        ]
       : input.previousState === undefined ||
           (input.previousState.bridgetDelegationPreference ?? "off") !== "off"
         ? [BRIDGET_OFF_INSTRUCTIONS]
