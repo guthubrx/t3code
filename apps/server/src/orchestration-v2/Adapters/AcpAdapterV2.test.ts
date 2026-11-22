@@ -8540,6 +8540,124 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.live("declines a prompt steer while a question waits, then answers it once", () =>
+    Effect.gen(function* () {
+      // 22/11/2026: Antigravity asked questions; a message steered the turn with a new prompt,
+      // the agent refused it and its session stayed wedged until the process was stopped.
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-acp-steer-during-question-",
+      });
+      const responseLog = path.join(directory, "responses.jsonl");
+      const instanceId = ProviderInstanceId.make("acp-test-steer-during-question");
+      const threadId = ThreadId.make("thread-acp-steer-during-question");
+      let promptCalls = 0;
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          steersWithPrompt: () => true,
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+            mockAgentPath: yield* bundledMockAgentPath,
+            environment: {
+              T3_ACP_EMIT_ELICITATION: "1",
+              T3_ACP_ELICITATION_SCHEMA: JSON.stringify({
+                type: "object",
+                properties: { choice: { type: "string", enum: ["a", "b"] } },
+                required: ["choice"],
+              }),
+              T3_ACP_ELICITATION_RESPONSE_LOG_PATH: responseLog,
+            },
+            wrapRuntime: (runtime) => ({
+              ...runtime,
+              prompt: (input, options) => {
+                promptCalls += 1;
+                return runtime.prompt(input, options);
+              },
+            }),
+          }),
+        },
+      });
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-acp-steer-during-question"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* runtime.events.pipe(
+        Stream.runForEach((event) => Queue.offer(events, event)),
+        Effect.forkScoped,
+      );
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const turn = makeTurnInput({
+        threadId,
+        providerThread,
+        instanceId,
+        runtimePolicy,
+        now: yield* DateTime.now,
+      });
+      yield* runtime.startTurn(turn);
+      let runningTurnId: string | undefined;
+      let requestId: string | undefined;
+      while (requestId === undefined) {
+        const event = yield* Queue.take(events);
+        if (event.type === "provider_turn.updated" && event.providerTurn.status === "running") {
+          runningTurnId = event.providerTurn.id;
+        }
+        if (event.type === "turn_item.updated" && event.turnItem.type === "user_input_request") {
+          requestId = event.turnItem.requestId;
+        }
+        if (event.type === "turn.terminal") return assert.fail("the turn ended before asking");
+      }
+      assert.isDefined(runningTurnId);
+
+      const steer = yield* runtime
+        .steerTurn({
+          threadId,
+          runId: turn.runId,
+          providerThread,
+          providerTurnId:
+            runningTurnId as ProviderAdapter.ProviderAdapterV2SteerInput["providerTurnId"],
+          message: { ...turn.message, text: "A message that arrives during the question" },
+        })
+        .pipe(Effect.flip);
+      assert.equal(steer._tag, "ProviderAdapterSteerDeclinedError");
+      assert.equal(promptCalls, 1, "no steering prompt reaches an agent that waits on a question");
+
+      yield* runtime.respondToRuntimeRequest({
+        requestId: requestId as Parameters<typeof runtime.respondToRuntimeRequest>[0]["requestId"],
+        answers: { choice: "b" },
+      });
+      while (true) {
+        const event = yield* Queue.take(events);
+        if (event.type === "turn.terminal") {
+          assert.equal(event.status, "completed");
+          break;
+        }
+      }
+      const responses = (yield* fileSystem.readFileString(responseLog))
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => Option.getOrThrow(decodeUnknownJson(line)));
+      assert.deepStrictEqual(responses, [{ action: "accept", content: { choice: "b" } }]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.live("asks form fields with their fixed choices and answers in the declared types", () =>
     Effect.gen(function* () {
       const { questions, response } = yield* runFormElicitation({
