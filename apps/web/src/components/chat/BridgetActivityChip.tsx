@@ -1,5 +1,6 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Local French Bridget UI copy */
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import * as Option from "effect/Option";
 import { Copy, ExternalLink, PanelRightOpen, Workflow } from "lucide-react";
 import { useEffect, useState, type MouseEvent } from "react";
 
@@ -13,7 +14,7 @@ import {
 import { namedClipboardTarget, writeTextToClipboard } from "../../hooks/useCopyToClipboard";
 import { readLocalApi } from "../../localApi";
 import { useRightPanelStore } from "../../rightPanelStore";
-import { useEnvironmentHttpBaseUrl } from "../../state/environments";
+import { usePreparedConnection } from "../../state/session";
 import { cn } from "../../lib/utils";
 import { ContextChip, ContextChipLabel } from "../ContextChip";
 import { PreviewCard, PreviewCardPopup, PreviewCardTrigger } from "../ui/preview-card";
@@ -109,7 +110,12 @@ export function BridgetActivityChip(props: {
   readonly environmentId?: EnvironmentId | undefined;
 }) {
   const resolvedEnvId = props.threadRef?.environmentId ?? props.environmentId ?? null;
-  const httpBaseUrl = useEnvironmentHttpBaseUrl(resolvedEnvId);
+  const prepared = usePreparedConnection(resolvedEnvId);
+  const httpBaseUrl = Option.isSome(prepared) ? prepared.value.httpBaseUrl : null;
+  const bearerToken =
+    Option.isSome(prepared) && prepared.value.httpAuthorization?._tag === "Bearer"
+      ? prepared.value.httpAuthorization.token
+      : null;
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const initialCached = getCachedBridgetActivityCard(
@@ -140,11 +146,15 @@ export function BridgetActivityChip(props: {
     if (cached && !shouldForceRefresh) {
       return;
     }
+    if (httpBaseUrl === null) {
+      return;
+    }
     void fetchBridgetActivityCard(
       httpBaseUrl,
       props.activityRef.ref,
       props.activityRef.kind,
       shouldForceRefresh,
+      bearerToken,
     ).then((res) => {
       if (cancelled) return;
       if (res.ok) {
@@ -156,7 +166,7 @@ export function BridgetActivityChip(props: {
     return () => {
       cancelled = true;
     };
-  }, [httpBaseUrl, props.activityRef.ref, props.activityRef.kind, open]);
+  }, [httpBaseUrl, bearerToken, props.activityRef.ref, props.activityRef.kind, open]);
 
   const { card, errorMsg, settled } = cardState;
   const targetKind = card?.kind ?? props.activityRef.kind;

@@ -1,6 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Local French Bridget UI copy */
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ProjectId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import * as Option from "effect/Option";
 import { ExternalLink, List, MessagesSquare, RefreshCw, Workflow } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
@@ -8,7 +9,7 @@ import { useRenderedAppearance } from "../hooks/useTheme";
 import { buildBridgetDrawerUrl, buildExternalBridgetConsoleUrl } from "../lib/bridgetConsole";
 import { readLocalApi } from "../localApi";
 import { useRightPanelStore } from "../rightPanelStore";
-import { useEnvironmentHttpBaseUrl } from "../state/environments";
+import { usePreparedConnection } from "../state/session";
 import { cn } from "../lib/utils";
 import { BridgetPanel } from "./BridgetPanel";
 import { Button } from "./ui/button";
@@ -43,7 +44,12 @@ export function BridgetConsolePanel(props: {
   const target = useRightPanelStore(
     (state) => state.bridgetActivityTargetByThreadKey[threadKey] ?? null,
   );
-  const httpBaseUrl = useEnvironmentHttpBaseUrl(props.environmentId);
+  const prepared = usePreparedConnection(props.environmentId);
+  const httpBaseUrl = Option.isSome(prepared) ? prepared.value.httpBaseUrl : null;
+  const bearerToken =
+    Option.isSome(prepared) && prepared.value.httpAuthorization?._tag === "Bearer"
+      ? prepared.value.httpAuthorization.token
+      : null;
   const resolvedTheme = useRenderedAppearance();
   const [subTabOverride, setSubTabOverride] = useState<{
     readonly tab: "activity" | "threads";
@@ -82,8 +88,12 @@ export function BridgetConsolePanel(props: {
       query: (sameOriginFrame ? mountSnapshot.target : effectiveTarget)
         ? null
         : (props.projectName ?? null),
+      bearerToken,
     });
-    return reloadNonce > 0 ? `${base}&_r=${reloadNonce}` : base;
+    if (reloadNonce <= 0) return base;
+    const hashIdx = base.indexOf("#");
+    if (hashIdx === -1) return `${base}&_r=${reloadNonce}`;
+    return `${base.slice(0, hashIdx)}&_r=${reloadNonce}${base.slice(hashIdx)}`;
   })();
 
   // Sync graph selection live via postMessage when same-origin.
@@ -192,20 +202,29 @@ export function BridgetConsolePanel(props: {
 
       {subTab === "activity" ? (
         <div className="relative min-h-0 flex-1">
-          {/* oxlint-disable-next-line react/iframe-missing-sandbox -- trusted local Bridget console served via authenticated same-origin proxy */}
-          <iframe
-            ref={iframeRef}
-            title="Console Bridget : Activité et Graphes"
-            src={iframeSrc}
-            className="h-full w-full border-0 bg-transparent"
-            onLoad={() => {
-              iframeLoadedRef.current = true;
-              const frameWin = iframeRef.current?.contentWindow;
-              if (frameWin && sameOriginFrame) {
-                frameWin.postMessage({ type: "bridget:theme", theme: resolvedTheme }, iframeOrigin);
-              }
-            }}
-          />
+          {httpBaseUrl ? (
+            /* oxlint-disable-next-line react/iframe-missing-sandbox -- trusted local Bridget console served via authenticated same-origin proxy */
+            <iframe
+              ref={iframeRef}
+              title="Console Bridget : Activité et Graphes"
+              src={iframeSrc}
+              className="h-full w-full border-0 bg-transparent"
+              onLoad={() => {
+                iframeLoadedRef.current = true;
+                const frameWin = iframeRef.current?.contentWindow;
+                if (frameWin && sameOriginFrame) {
+                  frameWin.postMessage(
+                    { type: "bridget:theme", theme: resolvedTheme },
+                    iframeOrigin,
+                  );
+                }
+              }}
+            />
+          ) : (
+            <div className="flex h-full items-center justify-center p-4 text-xs text-muted-foreground">
+              Connexion au serveur local en cours...
+            </div>
+          )}
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-hidden">

@@ -120,6 +120,7 @@ export function buildBridgetDrawerUrl(options: {
   readonly theme: "light" | "dark";
   readonly target?: { readonly kind: BridgetActivityKind; readonly id: string } | null;
   readonly query?: string | null;
+  readonly bearerToken?: string | null;
 }): string {
   const params = new URLSearchParams({
     view: "activity",
@@ -133,7 +134,8 @@ export function buildBridgetDrawerUrl(options: {
   if (options.query?.trim()) {
     params.set("q", options.query.trim());
   }
-  return `${buildBridgetConsoleProxyBase(options.httpBaseUrl)}/?${params.toString()}`;
+  const hash = options.bearerToken ? `#t3t=${encodeURIComponent(options.bearerToken)}` : "";
+  return `${buildBridgetConsoleProxyBase(options.httpBaseUrl)}/?${params.toString()}${hash}`;
 }
 
 export function buildExternalBridgetConsoleUrl(
@@ -183,6 +185,7 @@ export async function fetchBridgetActivityCard(
   ref: string,
   kind: BridgetActivityKind = "auto",
   force = false,
+  bearerToken: string | null = null,
 ): Promise<CardResult> {
   const key = `${httpBaseUrl ?? ""}|${kind}|${ref}`;
   if (!force) {
@@ -197,7 +200,10 @@ export async function fetchBridgetActivityCard(
     try {
       const resp = await fetch(url, {
         method: "GET",
-        credentials: "include",
+        // Desktop packaged Electron authenticates via Bearer header and receives `Access-Control-Allow-Origin: *`,
+        // so `credentials: "include"` must only be used for cookie-backed browser sessions.
+        credentials: bearerToken ? "same-origin" : "include",
+        ...(bearerToken ? { headers: { Authorization: `Bearer ${bearerToken}` } } : {}),
         cache: "no-store",
       });
       const data = (await resp.json().catch(() => null)) as

@@ -1,11 +1,13 @@
 import * as NodeOS from "node:os";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts";
+import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import {
   HttpClient,
   HttpClientRequest,
@@ -19,12 +21,37 @@ import { requestUrl } from "../requestUrl.ts";
 
 export const BRIDGET_CONSOLE_PROXY_PREFIX = "/api/bridget-console";
 
-interface BridgetPersistentSession {
-  readonly version: number;
-  readonly port: number;
-  readonly session_id: string;
-  readonly client_token: string;
-}
+// Static console UI shell assets contain no private data; all `/api/*` endpoints remain strictly authenticated.
+const STATIC_CONSOLE_SHELL_PATHS: ReadonlySet<string> = new Set([
+  "/",
+  "/favicon.svg",
+  "/favicon.ico",
+  "/assets/bridget-logo.svg",
+  "/assets/styles.css",
+  "/assets/app.js",
+  "/assets/api.js",
+  "/assets/logos.js",
+  "/assets/views/accounts.js",
+  "/assets/views/activity.js",
+  "/assets/views/machines.js",
+  "/assets/views/settings.js",
+  "/assets/views/usage.js",
+]);
+
+const IFRAME_BEARER_BOOTSTRAP_SCRIPT = `<script>(function(){var K="t3_bridget_proxy_bearer";if(location.hash&&location.hash.indexOf("#t3t=")===0){try{sessionStorage.setItem(K,decodeURIComponent(location.hash.slice(5)));}catch(e){}try{history.replaceState(null,"",location.pathname+location.search);}catch(e){}}var origFetch=window.fetch.bind(window);window.fetch=function(input,init){var tok="";try{tok=sessionStorage.getItem(K)||"";}catch(e){}if(!tok)return origFetch(input,init);var urlStr=typeof input==="string"?input:(input&&typeof input.url==="string"?input.url:"");try{var u=new URL(urlStr,document.baseURI);if(u.origin===location.origin){var nextInit=Object.assign({},init);var hdrs=new Headers(init&&init.headers?init.headers:(input&&input.headers?input.headers:undefined));if(!hdrs.has("Authorization"))hdrs.set("Authorization","Bearer "+tok);nextInit.headers=hdrs;return origFetch(input,nextInit);}}catch(e){}return origFetch(input,init);};})();</script>`;
+
+const BridgetPersistentSessionSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  port: Schema.Number,
+  session_id: Schema.String,
+  client_token: Schema.String,
+});
+
+type BridgetPersistentSession = typeof BridgetPersistentSessionSchema.Type;
+
+const decodePersistentSession = Schema.decodeUnknownOption(
+  Schema.fromJsonString(BridgetPersistentSessionSchema),
+);
 
 let cachedSession: { path: string; mtimeMs: number; session: BridgetPersistentSession } | null =
   null;
@@ -32,11 +59,13 @@ let cachedSession: { path: string; mtimeMs: number; session: BridgetPersistentSe
 const readBridgetConsoleSession = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const customHome = process.env.BRIDGET_HOME?.trim();
+  const bridgetHomeConfig = Config.option(Config.String("BRIDGET_HOME"));
+  const customHomeOption = yield* bridgetHomeConfig.pipe(
+    Effect.orElseSucceed(() => Option.none<string>()),
+  );
+  const customHome = Option.isSome(customHomeOption) ? customHomeOption.value.trim() : "";
   const base =
-    customHome && customHome.length > 0
-      ? customHome
-      : path.join(NodeOS.homedir(), ".cache", "bridget-core");
+    customHome.length > 0 ? customHome : path.join(NodeOS.homedir(), ".cache", "bridget-core");
   const sessionPath = path.join(base, "console-session.json");
   const stat = yield* fileSystem.stat(sessionPath).pipe(Effect.orElseSucceed(() => null));
   if (stat === null || stat.type !== "File") {
@@ -52,31 +81,20 @@ const readBridgetConsoleSession = Effect.gen(function* () {
   }
   const raw = yield* fileSystem.readFileString(sessionPath).pipe(Effect.orElseSucceed(() => null));
   if (raw === null) return null;
-  let parsed: Partial<BridgetPersistentSession>;
-  try {
-    parsed = JSON.parse(raw) as Partial<BridgetPersistentSession>;
-  } catch {
+  const decoded = decodePersistentSession(raw);
+  if (Option.isNone(decoded)) {
     return null;
   }
+  const parsed = decoded.value;
   if (
-    parsed.version === 1 &&
-    typeof parsed.port === "number" &&
     Number.isInteger(parsed.port) &&
     parsed.port > 0 &&
     parsed.port <= 65_535 &&
-    typeof parsed.session_id === "string" &&
     parsed.session_id.length > 0 &&
-    typeof parsed.client_token === "string" &&
     parsed.client_token.length > 0
   ) {
-    const session: BridgetPersistentSession = {
-      version: 1,
-      port: parsed.port,
-      session_id: parsed.session_id,
-      client_token: parsed.client_token,
-    };
-    cachedSession = { path: sessionPath, mtimeMs, session };
-    return session;
+    cachedSession = { path: sessionPath, mtimeMs, session: parsed };
+    return parsed;
   }
   return null;
 });
@@ -93,6 +111,14 @@ export function sanitizeBridgetConsoleSubpath(pathname: string): string | null {
     return null;
   }
   return rest.length === 0 ? "/" : rest;
+}
+
+export function injectBridgetIframeBearerBootstrap(html: string): string {
+  const headClose = html.indexOf("</head>");
+  if (headClose === -1) {
+    return `${IFRAME_BEARER_BOOTSTRAP_SCRIPT}${html}`;
+  }
+  return `${html.slice(0, headClose)}${IFRAME_BEARER_BOOTSTRAP_SCRIPT}${html.slice(headClose)}`;
 }
 
 function unavailableResponse(wantsHtml: boolean, detail: string) {
@@ -130,9 +156,6 @@ const proxyHandler = Effect.gen(function* () {
   if (method !== "GET" && method !== "POST") {
     return HttpServerResponse.text("Method Not Allowed", { status: 405 });
   }
-  yield* authenticateMediaRequest(
-    method === "POST" ? AuthOrchestrationOperateScope : AuthOrchestrationReadScope,
-  );
 
   // Enforce trailing slash on root mount so relative ./assets/ and ./api/ URLs resolve under /api/bridget-console/.
   if (url.value.pathname === BRIDGET_CONSOLE_PROXY_PREFIX && method === "GET") {
@@ -144,6 +167,13 @@ const proxyHandler = Effect.gen(function* () {
   const upstreamPath = sanitizeBridgetConsoleSubpath(url.value.pathname);
   if (upstreamPath === null) {
     return HttpServerResponse.text("Invalid path", { status: 400 });
+  }
+
+  const isStaticShellAsset = method === "GET" && STATIC_CONSOLE_SHELL_PATHS.has(upstreamPath);
+  if (!isStaticShellAsset) {
+    yield* authenticateMediaRequest(
+      method === "POST" ? AuthOrchestrationOperateScope : AuthOrchestrationReadScope,
+    );
   }
 
   const wantsHtml =
@@ -197,6 +227,15 @@ const proxyHandler = Effect.gen(function* () {
   const location = upstream.headers.location;
   if (location && location.startsWith("/")) {
     responseHeaders.location = `${BRIDGET_CONSOLE_PROXY_PREFIX}${location}`;
+  }
+
+  if (upstreamPath === "/" && upstream.status === 200 && contentType.includes("text/html")) {
+    const html = injectBridgetIframeBearerBootstrap(new TextDecoder().decode(payload));
+    return HttpServerResponse.text(html, {
+      status: upstream.status,
+      contentType,
+      headers: responseHeaders,
+    });
   }
 
   return HttpServerResponse.uint8Array(new Uint8Array(payload), {
