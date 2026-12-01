@@ -166,11 +166,22 @@ export interface ThreadPanelVisibility {
   popoverOpen: boolean;
 }
 
+export interface BridgetActivityPanelTarget {
+  readonly kind: "graph" | "task" | "auto";
+  readonly id: string;
+  readonly nonce: number;
+}
+
 interface RightPanelStoreState {
   byThreadKey: Record<string, ThreadRightPanelState>;
   /** Only references; closing or rebuilding surfaces must not lose the human choice. */
   bridgetSelectionByContextKey: Record<string, string>;
   setBridgetSelection: (contextKey: string, sharedThreadId: string | null) => void;
+  bridgetActivityTargetByThreadKey: Record<string, BridgetActivityPanelTarget>;
+  openBridgetActivity: (
+    ref: ScopedThreadRef,
+    target: { readonly kind: "graph" | "task" | "auto"; readonly id: string },
+  ) => void;
   pendingMaximizeThreadKey: string | null;
   requestMaximize: (ref: ScopedThreadRef) => void;
   consumeMaximizeRequest: (ref: ScopedThreadRef) => boolean;
@@ -820,6 +831,21 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
     (set, get) => ({
       byThreadKey: {},
       bridgetSelectionByContextKey: {},
+      bridgetActivityTargetByThreadKey: {},
+      openBridgetActivity: (ref, target) => {
+        const key = scopedThreadKey(ref);
+        set((state) => {
+          const prev = state.bridgetActivityTargetByThreadKey[key];
+          const nextNonce = (prev?.nonce ?? 0) + 1;
+          return {
+            bridgetActivityTargetByThreadKey: {
+              ...state.bridgetActivityTargetByThreadKey,
+              [key]: { kind: target.kind, id: target.id, nonce: nextNonce },
+            },
+          };
+        });
+        get().open(ref, "bridget");
+      },
       setBridgetSelection: (contextKey, sharedThreadId) => {
         if (
           !parseBridgetContextKey(contextKey) ||

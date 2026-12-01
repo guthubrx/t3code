@@ -106,7 +106,9 @@ import { parseAssistantCitationHref } from "@t3tools/shared/assistantCitations";
 import { parseComposerContextHref } from "@t3tools/shared/composerContextReferences";
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
 import { AssistantCitationEmbed } from "./chat/AssistantCitationChip";
+import { BridgetActivityChip } from "./chat/BridgetActivityChip";
 import { MarkdownThreadLink } from "./chat/MarkdownThreadLink";
+import { parseBridgetConsoleHref, parseBridgetInlineActivityRef } from "../lib/bridgetConsole";
 import { mathKind } from "@t3tools/shared/markdownMath";
 import remarkMath from "remark-math";
 import {
@@ -1269,6 +1271,19 @@ const CHAT_MARKDOWN_COMPONENTS = {
         <span>{label}</span>
       );
     }
+    const bridgetHrefRef = href ? parseBridgetConsoleHref(href) : null;
+    if (bridgetHrefRef) {
+      const linkText = hastPlainTextDeep(node).trim();
+      const label = linkText && linkText !== href ? linkText : null;
+      return (
+        <BridgetActivityChip
+          activityRef={bridgetHrefRef}
+          label={label}
+          threadRef={threadRef}
+          environmentId={environmentId ?? undefined}
+        />
+      );
+    }
     const normalizedHref = href ? normalizeMarkdownLinkHrefKey(href) : "";
     const fileLinkMeta = normalizedHref
       ? (markdownFileLinkMetaByHref.get(normalizedHref) ??
@@ -1543,6 +1558,8 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const {
       cwd,
       imageBaseDir,
+      threadRef,
+      environmentId,
       inlineCodeFileLinkMetaByText,
       fileLinkChip,
       mathEnabled,
@@ -1561,6 +1578,16 @@ const CHAT_MARKDOWN_COMPONENTS = {
     }
     if (!inert && node?.properties?.dataInlineCode != null) {
       const codeText = nodeToPlainText(children);
+      const bridgetInlineRef = parseBridgetInlineActivityRef(codeText);
+      if (bridgetInlineRef) {
+        return (
+          <BridgetActivityChip
+            activityRef={bridgetInlineRef}
+            threadRef={threadRef}
+            environmentId={environmentId ?? undefined}
+          />
+        );
+      }
       const fileLinkMeta =
         inlineCodeFileLinkMetaByText.get(codeText.trim()) ??
         resolveInlineCodeFileLinkMeta(codeText, cwd, imageBaseDir ?? cwd);

@@ -206,7 +206,7 @@ import {
 } from "../previewMiniPlayerStore";
 import { threadPullRequestPanelTarget } from "./pullRequest/pullRequestDetail.logic";
 import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialog";
-import { BridgetPanel } from "./BridgetPanel";
+import { BridgetConsolePanel } from "./BridgetConsolePanel";
 import { BridgetLineageSubscription, BridgetTaskJournal } from "./BridgetTaskJournal";
 import { useBridgetComposer } from "./chat/useBridgetComposer";
 import { Button } from "./ui/button";
@@ -3419,12 +3419,16 @@ export default function ChatView(props: ChatViewProps) {
     if (activeThreadRef && bridgetAvailable)
       useRightPanelStore.getState().open(activeThreadRef, "bridget");
   };
+  const bridgetProjectQuery =
+    activeProject?.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1) ?? null;
   const rightPanelContent = activeThreadRef ? (
     renderedRightPanelSurface?.kind === "bridget" ? (
-      <BridgetPanel
+      <BridgetConsolePanel
+        threadRef={activeThreadRef}
         environmentId={activeThreadRef.environmentId}
         threadId={isServerThread ? activeThreadRef.threadId : null}
         projectId={activeProject?.id ?? null}
+        projectName={bridgetProjectQuery}
         visible={rightPanelOpen && activeRightPanelSurface?.kind === "bridget"}
       />
     ) : (
